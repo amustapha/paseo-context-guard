@@ -1,0 +1,52 @@
+import type { PluginServerContext } from "@getpaseo/plugin/server";
+import {
+  archiveAgentRpc,
+  compactAgentRpc,
+  resetCounterRpc,
+  snapshotRpc,
+} from "./shared/contracts.js";
+import { contextGuardSettings, DEFAULT_SETTINGS, type ContextGuardSettings } from "./shared/settings.js";
+import { ContextGuardTracker } from "./server/tracker.js";
+
+export default function contribute(server: PluginServerContext) {
+  const settingsHandle = server.registerSettings(contextGuardSettings);
+  const tracker = new ContextGuardTracker();
+  const removeHooks = tracker.registerHooks(server);
+
+  async function readSettings(): Promise<ContextGuardSettings> {
+    try {
+      const result = await settingsHandle.read();
+      if (result && typeof result === "object") {
+        const candidate =
+          "values" in result && result.values && typeof result.values === "object"
+            ? (result.values as Partial<ContextGuardSettings>)
+            : (result as Partial<ContextGuardSettings>);
+        return { ...DEFAULT_SETTINGS, ...candidate };
+      }
+    } catch {
+      // Fall back to defaults if settings haven't been initialized yet.
+    }
+    return { ...DEFAULT_SETTINGS };
+  }
+
+  server.handle(snapshotRpc, async (input, { paseo }) => {
+    const settings = await readSettings();
+    return tracker.getSnapshot(paseo, settings, input.workspaceId);
+  });
+
+  server.handle(compactAgentRpc, async ({ agentId }, { paseo }) => {
+    return tracker.compactAgent(paseo, agentId);
+  });
+
+  server.handle(archiveAgentRpc, async ({ agentId }, { paseo }) => {
+    return tracker.archiveAgent(paseo, agentId);
+  });
+
+  server.handle(resetCounterRpc, async ({ agentId }) => {
+    return tracker.resetCounter(agentId);
+  });
+
+  return () => {
+    removeHooks();
+  };
+}
