@@ -16,7 +16,7 @@ function GuardPillPopover({
   openScreen,
 }: PluginComposerPillPopoverProps) {
   const { data } = useContextGuardSnapshot();
-  const { compact, handoffAndArchive, archive, reset } = useContextGuardActions();
+  const { compact, handoffAndArchive, cancelQueued, archive, reset } = useContextGuardActions();
   const report = data?.agents.find((a) => a.agentId === agentId);
 
   if (!report) {
@@ -32,7 +32,11 @@ function GuardPillPopover({
   const isEvict = report.level === "evict";
   const toneColor = isEvict ? theme.colors.statusDanger : theme.colors.statusWarning;
   const isBusy = report.status === "running" || report.status === "initializing";
-  const mutating = compact.isPending || handoffAndArchive.isPending || archive.isPending;
+  const mutating =
+    compact.isPending ||
+    handoffAndArchive.isPending ||
+    cancelQueued.isPending ||
+    archive.isPending;
 
   return (
     <View style={{ flex: 1, minHeight: 0, backgroundColor: theme.colors.surface0 }}>
@@ -75,14 +79,51 @@ function GuardPillPopover({
           </View>
         </View>
 
+        {report.queuedAction ? (
+          <View
+            style={{
+              backgroundColor: theme.colors.surface1,
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: theme.colors.accent,
+              padding: 10,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+            }}
+          >
+            <Text style={{ color: theme.colors.foreground, fontSize: 12, flex: 1 }}>
+              {report.queuedAction === "handoff_archive"
+                ? "Queued: handoff & archive when this turn finishes."
+                : "Queued: /compact when this turn finishes."}
+            </Text>
+            <Pressable
+              accessibilityRole="button"
+              disabled={mutating}
+              onPress={() => cancelQueued.mutate(agentId)}
+              style={{
+                backgroundColor: theme.colors.surface2,
+                paddingHorizontal: 8,
+                paddingVertical: 5,
+                borderRadius: 6,
+              }}
+            >
+              <Text style={{ color: theme.colors.foreground, fontSize: 11, fontWeight: "600" }}>
+                Cancel
+              </Text>
+            </Pressable>
+          </View>
+        ) : null}
+
         <View style={{ gap: 8 }}>
           <Pressable
             accessibilityRole="button"
-            disabled={isBusy || mutating}
+            disabled={mutating || report.queuedAction === "compact"}
             onPress={() => {
               compact.mutate(agentId, {
                 onSuccess: (res) => {
-                  if (res.ok) close();
+                  if (res.ok && !res.queued) close();
                 },
               });
             }}
@@ -91,40 +132,38 @@ function GuardPillPopover({
               justifyContent: "center",
               alignItems: "center",
               gap: 6,
-              backgroundColor: isBusy ? theme.colors.surface2 : theme.colors.accent,
+              backgroundColor: theme.colors.accent,
               paddingVertical: 10,
               paddingHorizontal: 12,
               borderRadius: 8,
-              opacity: isBusy || mutating ? 0.6 : 1,
+              opacity: mutating || report.queuedAction === "compact" ? 0.6 : 1,
             }}
           >
-            <Icon
-              name="Minimize2"
-              size={14}
-              color={isBusy ? theme.colors.foregroundMuted : theme.colors.accentForeground}
-            />
+            <Icon name="Minimize2" size={14} color={theme.colors.accentForeground} />
             <Text
               style={{
-                color: isBusy ? theme.colors.foregroundMuted : theme.colors.accentForeground,
+                color: theme.colors.accentForeground,
                 fontSize: 13,
                 fontWeight: "600",
               }}
             >
               {compact.isPending
-                ? "Compacting..."
-                : isBusy
-                  ? "Wait for turn to finish"
-                  : "Compact (/compact)"}
+                ? "Working..."
+                : report.queuedAction === "compact"
+                  ? "Queued: /compact after turn"
+                  : isBusy
+                    ? "Queue compact (after turn)"
+                    : "Compact (/compact)"}
             </Text>
           </Pressable>
 
           <Pressable
             accessibilityRole="button"
-            disabled={isBusy || mutating}
+            disabled={mutating || report.queuedAction === "handoff_archive"}
             onPress={() => {
               handoffAndArchive.mutate(agentId, {
                 onSuccess: (res) => {
-                  if (res.ok) close();
+                  if (res.ok && !res.queued) close();
                 },
               });
             }}
@@ -139,14 +178,18 @@ function GuardPillPopover({
               paddingVertical: 10,
               paddingHorizontal: 12,
               borderRadius: 8,
-              opacity: isBusy || mutating ? 0.6 : 1,
+              opacity: mutating || report.queuedAction === "handoff_archive" ? 0.6 : 1,
             }}
           >
             <Icon name="ArrowRightLeft" size={14} color={toneColor} />
             <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>
               {handoffAndArchive.isPending
-                ? "Handing off & archiving..."
-                : "Handoff to new agent & archive"}
+                ? "Working..."
+                : report.queuedAction === "handoff_archive"
+                  ? "Queued: handoff & archive after turn"
+                  : isBusy
+                    ? "Queue handoff & archive (after turn)"
+                    : "Handoff to new agent & archive"}
             </Text>
           </Pressable>
 
@@ -223,9 +266,14 @@ export function ComposerGuardPill({ agentId, openPopover }: PluginComposerPillIt
 
   const isEvict = report.level === "evict";
   const callsText = `${report.calls} ${report.calls === 1 ? "call" : "calls"}`;
-  const label = isEvict
-    ? `${formatTokens(report.contextTokens)} · Compact / Handoff`
-    : `${formatTokens(report.contextTokens)} · ${callsText}`;
+  const label =
+    report.queuedAction === "handoff_archive"
+      ? `${formatTokens(report.contextTokens)} · Handoff queued`
+      : report.queuedAction === "compact"
+        ? `${formatTokens(report.contextTokens)} · Compact queued`
+        : isEvict
+          ? `${formatTokens(report.contextTokens)} · Compact / Handoff`
+          : `${formatTokens(report.contextTokens)} · ${callsText}`;
 
   return (
     <ComposerPill

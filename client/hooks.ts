@@ -3,10 +3,14 @@ import { useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   archiveAgentRpc,
+  cancelQueuedActionRpc,
   compactAgentRpc,
+  compactAllRpc,
+  handoffAllRpc,
   handoffAndArchiveRpc,
   resetCounterRpc,
   snapshotRpc,
+  type BulkScope,
   type ContextGuardSnapshot,
 } from "../shared/contracts.js";
 
@@ -29,6 +33,9 @@ export function useContextGuardActions() {
   const runCompact = useRpc(compactAgentRpc);
   const runArchive = useRpc(archiveAgentRpc);
   const runHandoff = useRpc(handoffAndArchiveRpc);
+  const runCancelQueued = useRpc(cancelQueuedActionRpc);
+  const runCompactAll = useRpc(compactAllRpc);
+  const runHandoffAll = useRpc(handoffAllRpc);
   const runReset = useRpc(resetCounterRpc);
 
   const invalidate = () => {
@@ -38,7 +45,7 @@ export function useContextGuardActions() {
   const compact = useMutation({
     mutationFn: (agentId: string) => runCompact({ agentId }),
     onSuccess: (res) => {
-      toast.show(res.message, { variant: res.ok ? "success" : "warning" });
+      toast.show(res.message, { variant: res.ok ? (res.queued ? "info" : "success") : "warning" });
       invalidate();
     },
     onError: (err) => {
@@ -49,11 +56,46 @@ export function useContextGuardActions() {
   const handoffAndArchive = useMutation({
     mutationFn: (agentId: string) => runHandoff({ agentId }),
     onSuccess: (res) => {
-      toast.show(res.message, { variant: res.ok ? "success" : "warning" });
+      toast.show(res.message, { variant: res.ok ? (res.queued ? "info" : "success") : "warning" });
       invalidate();
     },
     onError: (err) => {
       toast.error(err instanceof Error ? err.message : "Failed to hand off and archive agent.");
+    },
+  });
+
+  const cancelQueued = useMutation({
+    mutationFn: (agentId: string) => runCancelQueued({ agentId }),
+    onSuccess: (res) => {
+      toast.show(res.message, { variant: "info" });
+      invalidate();
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : "Failed to cancel queued action.");
+    },
+  });
+
+  const compactAll = useMutation({
+    mutationFn: (input: { scope?: BulkScope; workspaceId?: string } = {}) =>
+      runCompactAll({ scope: input.scope ?? "attention", workspaceId: input.workspaceId }),
+    onSuccess: (res) => {
+      toast.show(res.message, { variant: res.ok ? "success" : "warning" });
+      invalidate();
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : "Failed to compact flagged agents.");
+    },
+  });
+
+  const handoffAll = useMutation({
+    mutationFn: (input: { scope?: BulkScope; workspaceId?: string } = {}) =>
+      runHandoffAll({ scope: input.scope ?? "attention", workspaceId: input.workspaceId }),
+    onSuccess: (res) => {
+      toast.show(res.message, { variant: res.ok ? "success" : "warning" });
+      invalidate();
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : "Failed to hand off flagged agents.");
     },
   });
 
@@ -79,5 +121,13 @@ export function useContextGuardActions() {
     },
   });
 
-  return { compact, handoffAndArchive, archive, reset };
+  return {
+    compact,
+    handoffAndArchive,
+    cancelQueued,
+    compactAll,
+    handoffAll,
+    archive,
+    reset,
+  };
 }

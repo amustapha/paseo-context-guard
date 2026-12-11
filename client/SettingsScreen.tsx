@@ -140,6 +140,7 @@ export function ContextGuardSettingsScreen({ theme, layout }: PluginSurfaceProps
       <SettingsSection title="Context window thresholds">
         <SettingsCard>
           <SettingsInput
+            key={`warn-ctx-${revision ?? "init"}`}
             label="Warning context tokens"
             hint="Show amber badge and composer pill above this context size (10,000–2,000,000)."
             initialValue={String(values.warnContextTokens)}
@@ -147,6 +148,7 @@ export function ContextGuardSettingsScreen({ theme, layout }: PluginSurfaceProps
             onChangeText={(text) => setDraft((prev) => ({ ...prev, warnContextTokens: text }))}
           />
           <SettingsInput
+            key={`evict-ctx-${revision ?? "init"}`}
             label="Eviction context tokens"
             hint="Flag agent in red as needing compaction or eviction (20,000–2,000,000)."
             initialValue={String(values.evictContextTokens)}
@@ -159,6 +161,7 @@ export function ContextGuardSettingsScreen({ theme, layout }: PluginSurfaceProps
       <SettingsSection title="Call count thresholds">
         <SettingsCard>
           <SettingsInput
+            key={`warn-calls-${revision ?? "init"}`}
             label="Warning calls"
             hint="Warn once an agent reaches this many model calls or turns (5–1,000)."
             initialValue={String(values.warnCalls)}
@@ -166,6 +169,7 @@ export function ContextGuardSettingsScreen({ theme, layout }: PluginSurfaceProps
             onChangeText={(text) => setDraft((prev) => ({ ...prev, warnCalls: text }))}
           />
           <SettingsInput
+            key={`evict-calls-${revision ?? "init"}`}
             label="Eviction calls"
             hint="Flag for eviction once an agent reaches this many calls (10–2,000)."
             initialValue={String(values.evictCalls)}

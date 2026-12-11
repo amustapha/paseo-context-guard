@@ -2,6 +2,7 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { z } from "zod";
+import { queuedActionSchema, type QueuedAction } from "../shared/contracts.js";
 
 export const agentCounterSchema = z.object({
   turns: z.number().int().nonnegative().default(0),
@@ -14,6 +15,7 @@ export const agentCounterSchema = z.object({
   totalCostUsd: z.number().nonnegative().nullable().default(null),
   updatedAt: z.string(),
   resetAt: z.string().nullable().default(null),
+  queuedAction: queuedActionSchema.nullable().default(null),
 });
 
 export type AgentCounter = z.infer<typeof agentCounterSchema>;
@@ -104,7 +106,29 @@ export class CounterStore {
       totalCostUsd: null,
       updatedAt: nowIso,
       resetAt: nowIso,
+      queuedAction: null,
     };
+    this.#schedulePersist();
+  }
+
+  setQueuedAction(agentId: string, action: QueuedAction | null, nowIso: string): void {
+    const prev = this.#data.agents[agentId];
+    this.#data.agents[agentId] = prev
+      ? { ...prev, queuedAction: action }
+      : {
+          turns: 0,
+          calls: 0,
+          lastContextTokens: 0,
+          contextMaxTokens: null,
+          cumulativeInputTokens: 0,
+          cumulativeCachedTokens: 0,
+          cumulativeOutputTokens: 0,
+          totalCostUsd: null,
+          updatedAt: nowIso,
+          resetAt: null,
+          queuedAction: action,
+        };
+    this.#prune();
     this.#schedulePersist();
   }
 

@@ -6,7 +6,9 @@ import {
   evaluateHealth,
   severityRank,
   type AgentContextReport,
+  type BulkScope,
   type ContextGuardSnapshot,
+  type QueuedAction,
   type WorkspaceContextSummary,
 } from "../shared/contracts.js";
 import { DEFAULT_SETTINGS, type ContextGuardSettings } from "../shared/settings.js";
@@ -184,6 +186,33 @@ function workspaceDisplayName(cwd: string, workspaceTitle: string | null | undef
 }
 
 const AUTO_ACTION_COOLDOWN_MS = 5 * 60 * 1000;
+const TURN_SETTLE_DELAY_MS = 200;
+
+function isAgentBusyStatus(status: string | null | undefined): boolean {
+  return status === "running" || status === "initializing";
+}
+
+function isTimestampAtOrAfter(aIso: string, bIso: string): boolean {
+  const aMs = Date.parse(aIso);
+  const bMs = Date.parse(bIso);
+  if (Number.isFinite(aMs) && Number.isFinite(bMs)) {
+    return aMs >= bMs;
+  }
+  return aIso >= bIso;
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export interface BulkActionResult {
+  ok: boolean;
+  executedCount: number;
+  queuedCount: number;
+  skippedCount: number;
+  failedCount: number;
+  message: string;
+}
 
 export class ContextGuardTracker {
   #store: CounterStore;
@@ -224,21 +253,24 @@ export class ContextGuardTracker {
 
     cleanups.push(
       server.addHook("agent.create.after", async ({ agent }) => {
-        await this.#store.load();
-        if (!this.#store.get(agent.id)) {
-          this.#store.set(agent.id, {
-            turns: 0,
-            calls: 0,
-            lastContextTokens: 0,
-            contextMaxTokens: null,
-            cumulativeInputTokens: 0,
-            cumulativeCachedTokens: 0,
-            cumulativeOutputTokens: 0,
-            totalCostUsd: null,
-            updatedAt: this.#now().toISOString(),
-            resetAt: null,
-          });
-        }
+        await this.#serialized(agent.id, async () => {
+          await this.#store.load();
+          if (!this.#store.get(agent.id)) {
+            this.#store.set(agent.id, {
+              turns: 0,
+              calls: 0,
+              lastContextTokens: 0,
+              contextMaxTokens: null,
+              cumulativeInputTokens: 0,
+              cumulativeCachedTokens: 0,
+              cumulativeOutputTokens: 0,
+              totalCostUsd: null,
+              updatedAt: this.#now().toISOString(),
+              resetAt: null,
+              queuedAction: null,
+            });
+          }
+        });
       }),
     );
 
@@ -246,7 +278,13 @@ export class ContextGuardTracker {
       server.addHook("agent.turn.after", async ({ agent, outcome }, { paseo }) => {
         await this.#store.load();
         const latest = await this.recordTurnAfter(paseo, agent.id);
-        if (outcome.kind !== "completed" || !latest) return;
+        if (!latest) return;
+
+        // First drain any user-queued compact or handoff action waiting for this turn to finish.
+        const drained = await this.drainQueuedAction(paseo, agent.id);
+        if (drained.ran) return;
+
+        if (outcome.kind !== "completed") return;
 
         const settings = await getSettings();
         if (settings.autoAction === "off") return;
@@ -258,9 +296,11 @@ export class ContextGuardTracker {
 
     cleanups.push(
       server.addHook("agent.archive.after", async ({ agent }) => {
-        await this.#store.load();
-        this.#store.delete(agent.id);
-        this.#lastAutoActionAt.delete(agent.id);
+        await this.#serialized(agent.id, async () => {
+          await this.#store.load();
+          this.#store.delete(agent.id);
+          this.#lastAutoActionAt.delete(agent.id);
+        });
       }),
     );
 
@@ -337,6 +377,7 @@ export class ContextGuardTracker {
         totalCostUsd: null,
         updatedAt: this.#now().toISOString(),
         resetAt: null,
+        queuedAction: null,
       };
 
       const probed =
@@ -367,6 +408,7 @@ export class ContextGuardTracker {
         totalCostUsd: nextCost,
         updatedAt: this.#now().toISOString(),
         resetAt: prev.resetAt,
+        queuedAction: prev.queuedAction ?? null,
       };
       this.#store.set(agentId, updated);
       return updated;
@@ -433,7 +475,7 @@ export class ContextGuardTracker {
       // Honor manual counter resets until a newer turn updates the agent.
       const recentlyReset =
         stored?.resetAt != null &&
-        (!agent.updatedAt || stored.resetAt >= agent.updatedAt) &&
+        (!agent.updatedAt || isTimestampAtOrAfter(stored.resetAt, agent.updatedAt)) &&
         stored.turns === 0;
 
       const probed =
@@ -452,21 +494,27 @@ export class ContextGuardTracker {
       const turns = stored?.turns ?? (probed && probed.calls > 0 ? 1 : 0);
       const calls = recentlyReset ? 0 : Math.max(stored?.calls ?? 0, probed?.calls ?? 0, turns);
 
-      const cumulativeInputTokens = Math.max(
-        stored?.cumulativeInputTokens ?? 0,
-        probed?.cumulativeInputTokens ?? 0,
-        live.inputTokens,
-      );
-      const cumulativeCachedTokens = Math.max(
-        stored?.cumulativeCachedTokens ?? 0,
-        probed?.cumulativeCachedTokens ?? 0,
-        live.cachedTokens,
-      );
-      const cumulativeOutputTokens = Math.max(
-        stored?.cumulativeOutputTokens ?? 0,
-        probed?.cumulativeOutputTokens ?? 0,
-        live.outputTokens,
-      );
+      const cumulativeInputTokens = recentlyReset
+        ? 0
+        : Math.max(
+            stored?.cumulativeInputTokens ?? 0,
+            probed?.cumulativeInputTokens ?? 0,
+            live.inputTokens,
+          );
+      const cumulativeCachedTokens = recentlyReset
+        ? 0
+        : Math.max(
+            stored?.cumulativeCachedTokens ?? 0,
+            probed?.cumulativeCachedTokens ?? 0,
+            live.cachedTokens,
+          );
+      const cumulativeOutputTokens = recentlyReset
+        ? 0
+        : Math.max(
+            stored?.cumulativeOutputTokens ?? 0,
+            probed?.cumulativeOutputTokens ?? 0,
+            live.outputTokens,
+          );
 
       const { level, reasons } = evaluateHealth(contextTokens, calls, settings);
       const contextRatio =
@@ -497,6 +545,7 @@ export class ContextGuardTracker {
         replayMultiplier: computeReplayMultiplier(contextTokens),
         level,
         reasons,
+        queuedAction: stored?.queuedAction ?? null,
         updatedAt: stored?.updatedAt ?? agent.updatedAt ?? this.#now().toISOString(),
       });
     }
@@ -511,12 +560,14 @@ export class ContextGuardTracker {
     const workspaces: Record<string, WorkspaceContextSummary> = {};
     let evictCount = 0;
     let warnCount = 0;
+    let queuedCount = 0;
     let highestContextTokens = 0;
     let highestCalls = 0;
 
     for (const report of reports) {
       if (report.level === "evict") evictCount += 1;
       else if (report.level === "warn") warnCount += 1;
+      if (report.queuedAction != null) queuedCount += 1;
       if (report.contextTokens > highestContextTokens) highestContextTokens = report.contextTokens;
       if (report.calls > highestCalls) highestCalls = report.calls;
 
@@ -558,6 +609,7 @@ export class ContextGuardTracker {
         activeAgents: reports.length,
         evictCount,
         warnCount,
+        queuedCount,
         highestContextTokens,
         highestCalls,
       },
@@ -566,10 +618,146 @@ export class ContextGuardTracker {
     };
   }
 
+  async #executeCompact(
+    paseo: PaseoApi,
+    agentId: string,
+    agent: PaseoAgent,
+  ): Promise<{ ok: boolean; queued: boolean; commandSent: string; message: string }> {
+    const ref = paseo.agents.ref(agentId);
+    const command = COMPACT_PROVIDERS.has(agent.provider) ? "/compact" : FALLBACK_HANDOFF_PROMPT;
+    await ref.send(command);
+    this.#store.reset(agentId, this.#now().toISOString());
+
+    return {
+      ok: true,
+      queued: false,
+      commandSent: command,
+      message:
+        command === "/compact"
+          ? "Sent /compact and reset local counters."
+          : "Sent handoff summary prompt and reset local counters.",
+    };
+  }
+
+  async #executeHandoffAndArchive(
+    paseo: PaseoApi,
+    agentId: string,
+    agent: PaseoAgent,
+  ): Promise<{
+    ok: boolean;
+    queued: boolean;
+    newAgentId: string | null;
+    archivedAt: string | null;
+    message: string;
+  }> {
+    const ref = paseo.agents.ref(agentId);
+    const [headPage, tailPage] = await Promise.all([
+      ref.timeline.refetch({ direction: "after", limit: 6 }).catch(() => ({ entries: [] })),
+      ref.timeline.refetch({ direction: "tail", limit: 24 }).catch(() => ({ entries: [] })),
+    ]);
+
+    const headInfo = extractTimelineText(headPage.entries ?? []);
+    const tailInfo = extractTimelineText(tailPage.entries ?? []);
+    const title = agent.title?.trim() || `${agent.provider} (${agent.id.slice(0, 7)})`;
+    const prompt = buildHandoffPrompt({
+      oldAgentId: agent.id,
+      title,
+      cwd: agent.cwd,
+      firstUser: headInfo.firstUser ?? tailInfo.firstUser,
+      recentUsers: tailInfo.recentUsers,
+      recentAssistants: tailInfo.recentAssistants,
+    });
+
+    const config = {
+      provider: buildProviderModelSpec(agent.provider, agent.model),
+      ...(agent.currentModeId ? { modeId: agent.currentModeId } : {}),
+      ...(agent.thinkingOptionId ? { thinkingOptionId: agent.thinkingOptionId } : {}),
+    };
+
+    const nextTitle = continuationTitle(agent.title);
+    const created = agent.workspaceId
+      ? await paseo.workspaces.ref(agent.workspaceId).agents.create({
+          config,
+          title: nextTitle,
+          prompt,
+          background: Boolean(agent.background),
+        })
+      : await paseo.agents.create({
+          config,
+          cwd: agent.cwd,
+          title: nextTitle,
+          prompt,
+          background: Boolean(agent.background),
+        });
+
+    const archived = await ref.archive();
+    this.#store.delete(agentId);
+
+    return {
+      ok: true,
+      queued: false,
+      newAgentId: created.id,
+      archivedAt: archived.archivedAt,
+      message: "Created fresh replacement agent with handoff summary and archived old agent.",
+    };
+  }
+
+  drainQueuedAction(
+    paseo: PaseoApi,
+    agentId: string,
+  ): Promise<{ ran: boolean; action: QueuedAction | null }> {
+    return this.#serialized(agentId, async () => {
+      await this.#store.load();
+      const action = this.#store.get(agentId)?.queuedAction ?? null;
+      if (!action) {
+        return { ran: false, action: null };
+      }
+
+      const ref = paseo.agents.ref(agentId);
+      let refreshed = await ref.refresh().catch(() => null);
+      let agent = refreshed?.agent ?? null;
+      if (agent && isAgentBusyStatus(agent.status)) {
+        // Brief settle wait in case status transitions right after agent.turn.after fires.
+        await delay(TURN_SETTLE_DELAY_MS);
+        refreshed = await ref.refresh().catch(() => null);
+        agent = refreshed?.agent ?? null;
+      }
+
+      if (!agent || agent.archivedAt) {
+        this.#store.setQueuedAction(agentId, null, this.#now().toISOString());
+        return { ran: false, action };
+      }
+
+      // If another turn genuinely started, keep the action queued for when it finishes.
+      if (isAgentBusyStatus(agent.status)) {
+        return { ran: false, action };
+      }
+
+      // Clear before executing to avoid re-triggering on /compact's own turn completion.
+      this.#store.setQueuedAction(agentId, null, this.#now().toISOString());
+
+      try {
+        if (action === "compact") {
+          const res = await this.#executeCompact(paseo, agentId, agent);
+          console.log(`[context-guard] Ran queued compact for ${agentId}: ${res.message}`);
+          return { ran: res.ok, action };
+        }
+        const res = await this.#executeHandoffAndArchive(paseo, agentId, agent);
+        console.log(
+          `[context-guard] Ran queued handoff & archive for ${agentId} -> ${res.newAgentId ?? "none"}: ${res.message}`,
+        );
+        return { ran: res.ok, action };
+      } catch (error) {
+        console.error(`[context-guard] Queued action (${action}) failed for ${agentId}:`, error);
+        return { ran: false, action };
+      }
+    });
+  }
+
   compactAgent(
     paseo: PaseoApi,
     agentId: string,
-  ): Promise<{ ok: boolean; commandSent: string; message: string }> {
+  ): Promise<{ ok: boolean; queued: boolean; commandSent: string; message: string }> {
     return this.#serialized(agentId, async () => {
       await this.#store.load();
       const ref = paseo.agents.ref(agentId);
@@ -578,28 +766,18 @@ export class ContextGuardTracker {
       if (!agent) {
         throw new Error(`Agent ${agentId} not found.`);
       }
-      if (agent.status === "running" || agent.status === "initializing") {
+      if (isAgentBusyStatus(agent.status)) {
+        this.#store.setQueuedAction(agentId, "compact", this.#now().toISOString());
         return {
-          ok: false,
+          ok: true,
+          queued: true,
           commandSent: "",
-          message: "Agent is currently busy; wait until the turn finishes before compacting.",
+          message: "Queued /compact — will run automatically when the current turn finishes.",
         };
       }
 
-      const command = COMPACT_PROVIDERS.has(agent.provider)
-        ? "/compact"
-        : FALLBACK_HANDOFF_PROMPT;
-      await ref.send(command);
-      this.#store.reset(agentId, this.#now().toISOString());
-
-      return {
-        ok: true,
-        commandSent: command,
-        message:
-          command === "/compact"
-            ? "Sent /compact and reset local counters."
-            : "Sent handoff summary prompt and reset local counters.",
-      };
+      this.#store.setQueuedAction(agentId, null, this.#now().toISOString());
+      return this.#executeCompact(paseo, agentId, agent);
     });
   }
 
@@ -623,6 +801,7 @@ export class ContextGuardTracker {
     agentId: string,
   ): Promise<{
     ok: boolean;
+    queued: boolean;
     newAgentId: string | null;
     archivedAt: string | null;
     message: string;
@@ -635,64 +814,126 @@ export class ContextGuardTracker {
       if (!agent) {
         throw new Error(`Agent ${agentId} not found.`);
       }
-      if (agent.status === "running" || agent.status === "initializing") {
+      if (isAgentBusyStatus(agent.status)) {
+        this.#store.setQueuedAction(agentId, "handoff_archive", this.#now().toISOString());
         return {
-          ok: false,
+          ok: true,
+          queued: true,
           newAgentId: null,
           archivedAt: null,
-          message: "Agent is currently busy; wait until the turn finishes before handing off.",
+          message:
+            "Queued handoff & archive — will run automatically when the current turn finishes.",
         };
       }
 
-      const [headPage, tailPage] = await Promise.all([
-        ref.timeline.refetch({ direction: "after", limit: 6 }).catch(() => ({ entries: [] })),
-        ref.timeline.refetch({ direction: "tail", limit: 24 }).catch(() => ({ entries: [] })),
-      ]);
+      this.#store.setQueuedAction(agentId, null, this.#now().toISOString());
+      return this.#executeHandoffAndArchive(paseo, agentId, agent);
+    });
+  }
 
-      const headInfo = extractTimelineText(headPage.entries ?? []);
-      const tailInfo = extractTimelineText(tailPage.entries ?? []);
-      const title = agent.title?.trim() || `${agent.provider} (${agent.id.slice(0, 7)})`;
-      const prompt = buildHandoffPrompt({
-        oldAgentId: agent.id,
-        title,
-        cwd: agent.cwd,
-        firstUser: headInfo.firstUser ?? tailInfo.firstUser,
-        recentUsers: tailInfo.recentUsers,
-        recentAssistants: tailInfo.recentAssistants,
-      });
-
-      const config = {
-        provider: buildProviderModelSpec(agent.provider, agent.model),
-        ...(agent.currentModeId ? { modeId: agent.currentModeId } : {}),
-        ...(agent.thinkingOptionId ? { thinkingOptionId: agent.thinkingOptionId } : {}),
-      };
-
-      const nextTitle = continuationTitle(agent.title);
-      const created = agent.workspaceId
-        ? await paseo.workspaces.ref(agent.workspaceId).agents.create({
-            config,
-            title: nextTitle,
-            prompt,
-            background: Boolean(agent.background),
-          })
-        : await paseo.agents.create({
-            config,
-            cwd: agent.cwd,
-            title: nextTitle,
-            prompt,
-            background: Boolean(agent.background),
-          });
-
-      const archived = await ref.archive();
-      this.#store.delete(agentId);
-
+  cancelQueuedAction(agentId: string): Promise<{ ok: boolean; message: string }> {
+    return this.#serialized(agentId, async () => {
+      await this.#store.load();
+      const hadQueued = this.#store.get(agentId)?.queuedAction != null;
+      this.#store.setQueuedAction(agentId, null, this.#now().toISOString());
       return {
         ok: true,
-        newAgentId: created.id,
-        archivedAt: archived.archivedAt,
-        message: "Created fresh replacement agent with handoff summary and archived old agent.",
+        message: hadQueued ? "Canceled queued action." : "No queued action to cancel.",
       };
     });
+  }
+
+  async compactAll(
+    paseo: PaseoApi,
+    settings: ContextGuardSettings,
+    scope: BulkScope = "attention",
+    workspaceId?: string,
+  ): Promise<BulkActionResult> {
+    return this.#runBulkAction(paseo, settings, scope, "compact", workspaceId);
+  }
+
+  async handoffAll(
+    paseo: PaseoApi,
+    settings: ContextGuardSettings,
+    scope: BulkScope = "attention",
+    workspaceId?: string,
+  ): Promise<BulkActionResult> {
+    return this.#runBulkAction(paseo, settings, scope, "handoff_archive", workspaceId);
+  }
+
+  async #runBulkAction(
+    paseo: PaseoApi,
+    settings: ContextGuardSettings,
+    scope: BulkScope,
+    action: QueuedAction,
+    workspaceId?: string,
+  ): Promise<BulkActionResult> {
+    const snapshot = await this.getSnapshot(paseo, settings, workspaceId);
+    const targets = snapshot.agents.filter((agent) =>
+      scope === "evict" ? agent.level === "evict" : agent.level !== "ok",
+    );
+
+    if (targets.length === 0) {
+      return {
+        ok: true,
+        executedCount: 0,
+        queuedCount: 0,
+        skippedCount: 0,
+        failedCount: 0,
+        message:
+          action === "compact"
+            ? "No flagged agents to compact."
+            : "No flagged agents to hand off.",
+      };
+    }
+
+    let executedCount = 0;
+    let queuedCount = 0;
+    let skippedCount = 0;
+    let failedCount = 0;
+
+    for (const target of targets) {
+      try {
+        const res =
+          action === "compact"
+            ? await this.compactAgent(paseo, target.agentId)
+            : await this.handoffAndArchiveAgent(paseo, target.agentId);
+        if (!res.ok) {
+          skippedCount += 1;
+        } else if (res.queued) {
+          queuedCount += 1;
+        } else {
+          executedCount += 1;
+        }
+      } catch (error) {
+        failedCount += 1;
+        console.error(
+          `[context-guard] Bulk ${action} failed for ${target.agentId}:`,
+          error,
+        );
+      }
+    }
+
+    const parts: string[] = [];
+    const verb = action === "compact" ? "Compacted" : "Handed off & archived";
+    if (executedCount > 0) {
+      parts.push(`${verb} ${executedCount} ${executedCount === 1 ? "agent" : "agents"}`);
+    }
+    if (queuedCount > 0) {
+      parts.push(`queued ${queuedCount} running ${queuedCount === 1 ? "agent" : "agents"}`);
+    }
+    if (failedCount > 0) {
+      parts.push(`${failedCount} failed`);
+    }
+
+    return {
+      ok: failedCount === 0,
+      executedCount,
+      queuedCount,
+      skippedCount,
+      failedCount,
+      message: parts.length > 0 ? `${parts.join(", ")}.` : "No changes applied.",
+    };
   }
 
   resetCounter(agentId: string): Promise<{ ok: boolean }> {

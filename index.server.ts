@@ -1,7 +1,10 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   archiveAgentRpc,
+  cancelQueuedActionRpc,
   compactAgentRpc,
+  compactAllRpc,
+  handoffAllRpc,
   handoffAndArchiveRpc,
   resetCounterRpc,
   snapshotRpc,
@@ -48,6 +51,20 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(handoffAndArchiveRpc, async ({ agentId }, { paseo }) => {
     return tracker.handoffAndArchiveAgent(paseo, agentId);
+  });
+
+  server.handle(cancelQueuedActionRpc, async ({ agentId }) => {
+    return tracker.cancelQueuedAction(agentId);
+  });
+
+  server.handle(compactAllRpc, async ({ scope, workspaceId }, { paseo }) => {
+    const settings = await readSettings();
+    return tracker.compactAll(paseo, settings, scope, workspaceId);
+  });
+
+  server.handle(handoffAllRpc, async ({ scope, workspaceId }, { paseo }) => {
+    const settings = await readSettings();
+    return tracker.handoffAll(paseo, settings, scope, workspaceId);
   });
 
   server.handle(resetCounterRpc, async ({ agentId }) => {

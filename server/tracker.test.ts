@@ -348,6 +348,7 @@ describe("ContextGuardTracker", () => {
       totalCostUsd: null,
       updatedAt: "2026-12-11T12:00:00Z",
       resetAt: null,
+      queuedAction: null,
     };
 
     const settings = {
@@ -368,6 +369,155 @@ describe("ContextGuardTracker", () => {
     const second = await tracker.maybeRunAutoAction(paseo, "ag_auto", overLimit, settings);
     expect(second.triggered).toBe(false);
     expect(sendMock).toHaveBeenCalledTimes(1);
+    await store.flush();
+  });
+
+  it("enqueues handoff for a running agent and drains it once the turn finishes", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "context-guard-queue-"));
+    tempDirs.push(dir);
+    const store = new CounterStore(join(dir, "state.json"));
+    const tracker = new ContextGuardTracker(store);
+
+    let agentStatus: "running" | "idle" = "running";
+    const createAgentMock = vi.fn().mockResolvedValue({ id: "ag_replacement" });
+    const archiveMock = vi.fn().mockResolvedValue({ archivedAt: "2026-12-11T12:30:00Z" });
+
+    const makeAgent = () => ({
+      id: "ag_busy",
+      workspaceId: "wks_1",
+      provider: "claude",
+      model: "claude-sonnet-5-5",
+      status: agentStatus,
+      cwd: "/repo/a",
+      title: "Busy task",
+      background: false,
+      archivedAt: null,
+      updatedAt: "2026-12-11T12:20:00Z",
+      lastUsage: { contextWindowUsedTokens: 190_000 },
+    });
+
+    const paseo = {
+      agents: {
+        list: vi.fn().mockImplementation(async () => ({ entries: [{ agent: makeAgent() }] })),
+        ref: vi.fn(() => ({
+          refresh: vi.fn().mockImplementation(async () => ({ agent: makeAgent() })),
+          archive: archiveMock,
+          timeline: {
+            refetch: vi.fn().mockResolvedValue({
+              entries: [
+                { item: { type: "user_message", text: "Refactor auth middleware" } },
+                { item: { type: "assistant_message", text: "Updated middleware and tests." } },
+              ],
+            }),
+          },
+        })),
+      },
+      workspaces: {
+        list: vi.fn().mockResolvedValue({ entries: [] }),
+        ref: vi.fn(() => ({ agents: { create: createAgentMock } })),
+      },
+    } as unknown as PaseoApi;
+
+    const queued = await tracker.handoffAndArchiveAgent(paseo, "ag_busy");
+    expect(queued.ok).toBe(true);
+    expect(queued.queued).toBe(true);
+    expect(createAgentMock).not.toHaveBeenCalled();
+
+    const snap = await tracker.getSnapshot(paseo);
+    expect(snap.totals.queuedCount).toBe(1);
+    expect(snap.agents[0]?.queuedAction).toBe("handoff_archive");
+
+    // Once the running turn ends, draining executes the handoff and archives the old agent.
+    agentStatus = "idle";
+    const drained = await tracker.drainQueuedAction(paseo, "ag_busy");
+    expect(drained.ran).toBe(true);
+    expect(drained.action).toBe("handoff_archive");
+    expect(createAgentMock).toHaveBeenCalledTimes(1);
+    expect(archiveMock).toHaveBeenCalledTimes(1);
+    await store.flush();
+  });
+
+  it("cancels a queued action and supports bulk compactAll/handoffAll across idle and running agents", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "context-guard-bulk-"));
+    tempDirs.push(dir);
+    const store = new CounterStore(join(dir, "state.json"));
+    const tracker = new ContextGuardTracker(store);
+
+    const sendMock = vi.fn().mockResolvedValue(undefined);
+    const agents = [
+      {
+        id: "ag_idle_evict",
+        workspaceId: "wks_1",
+        provider: "claude",
+        model: "claude-sonnet-5-5",
+        status: "idle",
+        cwd: "/repo/a",
+        title: "Idle bloated",
+        background: false,
+        archivedAt: null,
+        updatedAt: "2026-12-11T12:20:00Z",
+        lastUsage: { contextWindowUsedTokens: 170_000 },
+      },
+      {
+        id: "ag_running_warn",
+        workspaceId: "wks_1",
+        provider: "claude",
+        model: "claude-sonnet-5-5",
+        status: "running",
+        cwd: "/repo/a",
+        title: "Running warn",
+        background: false,
+        archivedAt: null,
+        updatedAt: "2026-12-11T12:21:00Z",
+        lastUsage: { contextWindowUsedTokens: 130_000 },
+      },
+      {
+        id: "ag_healthy",
+        workspaceId: "wks_1",
+        provider: "claude",
+        model: "claude-sonnet-5-5",
+        status: "idle",
+        cwd: "/repo/a",
+        title: "Healthy",
+        background: false,
+        archivedAt: null,
+        updatedAt: "2026-12-11T12:22:00Z",
+        lastUsage: { contextWindowUsedTokens: 30_000 },
+      },
+    ];
+
+    const paseo = {
+      agents: {
+        list: vi.fn().mockResolvedValue({ entries: agents.map((agent) => ({ agent })) }),
+        ref: vi.fn((id: string) => ({
+          refresh: vi.fn().mockResolvedValue({ agent: agents.find((a) => a.id === id) }),
+          send: sendMock,
+        })),
+      },
+      workspaces: {
+        list: vi.fn().mockResolvedValue({ entries: [] }),
+      },
+    } as unknown as PaseoApi;
+
+    const settings = {
+      warnContextTokens: 120_000,
+      evictContextTokens: 150_000,
+      warnCalls: 40,
+      evictCalls: 60,
+      includeBackgroundAgents: true,
+      autoAction: "off" as const,
+    };
+
+    const bulk = await tracker.compactAll(paseo, settings, "attention");
+    expect(bulk.ok).toBe(true);
+    expect(bulk.executedCount).toBe(1);
+    expect(bulk.queuedCount).toBe(1);
+    expect(sendMock).toHaveBeenCalledTimes(1);
+
+    expect(store.get("ag_running_warn")?.queuedAction).toBe("compact");
+    const canceled = await tracker.cancelQueuedAction("ag_running_warn");
+    expect(canceled.ok).toBe(true);
+    expect(store.get("ag_running_warn")?.queuedAction).toBeNull();
     await store.flush();
   });
 });

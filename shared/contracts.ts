@@ -13,6 +13,9 @@ export const evictionReasonSchema = z.enum([
 ]);
 export type EvictionReason = z.infer<typeof evictionReasonSchema>;
 
+export const queuedActionSchema = z.enum(["compact", "handoff_archive"]);
+export type QueuedAction = z.infer<typeof queuedActionSchema>;
+
 export const agentContextReportSchema = z.object({
   agentId: z.string(),
   workspaceId: z.string().nullable(),
@@ -35,6 +38,7 @@ export const agentContextReportSchema = z.object({
   replayMultiplier: z.number().nonnegative(),
   level: healthLevelSchema,
   reasons: z.array(evictionReasonSchema),
+  queuedAction: queuedActionSchema.nullable(),
   updatedAt: z.string(),
 });
 export type AgentContextReport = z.infer<typeof agentContextReportSchema>;
@@ -66,6 +70,7 @@ export const snapshotOutputSchema = z.object({
     activeAgents: z.number().int().nonnegative(),
     evictCount: z.number().int().nonnegative(),
     warnCount: z.number().int().nonnegative(),
+    queuedCount: z.number().int().nonnegative(),
     highestContextTokens: z.number().int().nonnegative(),
     highestCalls: z.number().int().nonnegative(),
   }),
@@ -89,6 +94,7 @@ export const compactAgentRpc = defineRpc({
   }),
   output: z.object({
     ok: z.boolean(),
+    queued: z.boolean(),
     commandSent: z.string(),
     message: z.string(),
   }),
@@ -112,10 +118,52 @@ export const handoffAndArchiveRpc = defineRpc({
   }),
   output: z.object({
     ok: z.boolean(),
+    queued: z.boolean(),
     newAgentId: z.string().nullable(),
     archivedAt: z.string().nullable(),
     message: z.string(),
   }),
+});
+
+export const cancelQueuedActionRpc = defineRpc({
+  name: "guard.cancel_queued",
+  input: z.object({
+    agentId: z.string().min(1),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    message: z.string(),
+  }),
+});
+
+export const bulkScopeSchema = z.enum(["evict", "attention"]);
+export type BulkScope = z.infer<typeof bulkScopeSchema>;
+
+const bulkActionOutputSchema = z.object({
+  ok: z.boolean(),
+  executedCount: z.number().int().nonnegative(),
+  queuedCount: z.number().int().nonnegative(),
+  skippedCount: z.number().int().nonnegative(),
+  failedCount: z.number().int().nonnegative(),
+  message: z.string(),
+});
+
+export const compactAllRpc = defineRpc({
+  name: "guard.compact_all",
+  input: z.object({
+    scope: bulkScopeSchema.default("attention"),
+    workspaceId: z.string().optional(),
+  }),
+  output: bulkActionOutputSchema,
+});
+
+export const handoffAllRpc = defineRpc({
+  name: "guard.handoff_all",
+  input: z.object({
+    scope: bulkScopeSchema.default("attention"),
+    workspaceId: z.string().optional(),
+  }),
+  output: bulkActionOutputSchema,
 });
 
 export const resetCounterRpc = defineRpc({
