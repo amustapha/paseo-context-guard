@@ -1,11 +1,15 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CounterStore } from "./store.js";
 import { ContextGuardTracker } from "./tracker.js";
-import { parseAntigravityTranscript, parseClaudeTranscript } from "./transcript-probe.js";
+import {
+  isValidSessionId,
+  parseAntigravityTranscript,
+  parseClaudeTranscript,
+} from "./transcript-probe.js";
 
 const tempDirs: string[] = [];
 
@@ -164,6 +168,84 @@ describe("ContextGuardTracker", () => {
     const archiveRes = await tracker.archiveAgent(paseo, "ag_evict");
     expect(archiveRes.ok).toBe(true);
     expect(archiveMock).toHaveBeenCalledTimes(1);
+    await store.flush();
+  });
+
+  it("serializes concurrent CounterStore loads and rejects traversal session IDs", async () => {
+    expect(isValidSessionId("abc-123_def.456")).toBe(true);
+    expect(isValidSessionId("../etc/passwd")).toBe(false);
+    expect(isValidSessionId("foo/bar")).toBe(false);
+    expect(isValidSessionId("a..b")).toBe(false);
+
+    const dir = await mkdtemp(join(tmpdir(), "context-guard-store-"));
+    tempDirs.push(dir);
+    const statePath = join(dir, "state.json");
+    await writeFile(
+      statePath,
+      JSON.stringify({
+        version: 1,
+        agents: {
+          ag_existing: {
+            turns: 12,
+            calls: 45,
+            lastContextTokens: 130_000,
+            contextMaxTokens: 200_000,
+            cumulativeInputTokens: 200_000,
+            cumulativeCachedTokens: 500_000,
+            cumulativeOutputTokens: 10_000,
+            totalCostUsd: 1.5,
+            updatedAt: "2026-12-11T10:00:00Z",
+            resetAt: null,
+          },
+        },
+      }),
+      "utf8",
+    );
+
+    const store = new CounterStore(statePath);
+    await Promise.all([store.load(), store.load(), store.load()]);
+    expect(store.get("ag_existing")?.calls).toBe(45);
+    expect(store.get("ag_existing")?.lastContextTokens).toBe(130_000);
+  });
+
+  it("clears flagged status after resetCounter until a newer turn updates the agent", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "context-guard-reset-"));
+    tempDirs.push(dir);
+    const store = new CounterStore(join(dir, "state.json"));
+    const tracker = new ContextGuardTracker(
+      store,
+      undefined,
+      () => new Date("2026-12-11T12:00:00Z"),
+    );
+
+    const fakeAgent = {
+      id: "ag_big",
+      workspaceId: "wks_1",
+      provider: "claude",
+      model: "claude-sonnet-5-5",
+      status: "idle",
+      cwd: "/repo/a",
+      title: "Large agent",
+      background: false,
+      archivedAt: null,
+      updatedAt: "2026-12-11T11:55:00Z",
+      lastUsage: { contextWindowUsedTokens: 180_000, contextWindowMaxTokens: 200_000 },
+    };
+
+    const paseo = {
+      agents: {
+        list: vi.fn().mockResolvedValue({ entries: [{ agent: fakeAgent }] }),
+      },
+      workspaces: {
+        list: vi.fn().mockResolvedValue({ entries: [] }),
+      },
+    } as unknown as PaseoApi;
+
+    expect((await tracker.getSnapshot(paseo)).agents[0]?.level).toBe("evict");
+    await tracker.resetCounter("ag_big");
+    const afterReset = await tracker.getSnapshot(paseo);
+    expect(afterReset.agents[0]?.level).toBe("ok");
+    expect(afterReset.agents[0]?.contextTokens).toBe(0);
     await store.flush();
   });
 });

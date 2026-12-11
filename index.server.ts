@@ -16,12 +16,14 @@ export default function contribute(server: PluginServerContext) {
   async function readSettings(): Promise<ContextGuardSettings> {
     try {
       const result = await settingsHandle.read();
+      if (result && typeof result === "object" && "status" in result) {
+        if (result.status === "ready" && result.values && typeof result.values === "object") {
+          return { ...DEFAULT_SETTINGS, ...(result.values as Partial<ContextGuardSettings>) };
+        }
+        return { ...DEFAULT_SETTINGS };
+      }
       if (result && typeof result === "object") {
-        const candidate =
-          "values" in result && result.values && typeof result.values === "object"
-            ? (result.values as Partial<ContextGuardSettings>)
-            : (result as Partial<ContextGuardSettings>);
-        return { ...DEFAULT_SETTINGS, ...candidate };
+        return { ...DEFAULT_SETTINGS, ...(result as Partial<ContextGuardSettings>) };
       }
     } catch {
       // Fall back to defaults if settings haven't been initialized yet.

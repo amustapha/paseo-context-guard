@@ -1,6 +1,8 @@
-import { readFile, stat } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 
 export interface TranscriptMetrics {
   calls: number;
@@ -17,7 +19,12 @@ interface CacheEntry {
 }
 
 const MAX_CACHE_ENTRIES = 250;
-const MAX_READ_BYTES = 8 * 1024 * 1024;
+const MAX_STREAM_BYTES = 64 * 1024 * 1024;
+const SAFE_SESSION_ID = /^[A-Za-z0-9._-]+$/;
+
+export function isValidSessionId(sessionId: string): boolean {
+  return SAFE_SESSION_ID.test(sessionId) && !sessionId.includes("..");
+}
 
 function encodeClaudeProjectDir(cwd: string): string {
   return cwd.replace(/[^A-Za-z0-9]/g, "-");
@@ -35,110 +42,145 @@ function num(value: unknown): number {
     : 0;
 }
 
-export function parseClaudeTranscript(raw: string): TranscriptMetrics {
-  const byMessage = new Map<
+class ClaudeAccumulator {
+  #byMessage = new Map<
     string,
     { input: number; cacheWrite: number; cacheRead: number; output: number; order: number }
   >();
-  let order = 0;
+  #order = 0;
 
-  for (const line of raw.split("\n")) {
-    if (!line.includes('"usage"')) continue;
+  pushLine(line: string): void {
+    if (!line.includes('"usage"')) return;
     let parsed: unknown;
     try {
       parsed = JSON.parse(line);
     } catch {
-      continue;
+      return;
     }
     const obj = asRecord(parsed);
-    if (!obj || obj["type"] !== "assistant") continue;
+    if (!obj || obj["type"] !== "assistant") return;
     const msg = asRecord(obj["message"]);
     const usage = msg ? asRecord(msg["usage"]) : null;
-    if (!msg || !usage) continue;
+    if (!msg || !usage) return;
 
     const input = num(usage["input_tokens"]);
     const cacheWrite = num(usage["cache_creation_input_tokens"]);
     const cacheRead = num(usage["cache_read_input_tokens"]);
     const output = num(usage["output_tokens"]);
-    if (input + cacheWrite + cacheRead + output === 0) continue;
+    if (input + cacheWrite + cacheRead + output === 0) return;
 
     const id =
       (typeof msg["id"] === "string" && msg["id"]) ||
       (typeof obj["requestId"] === "string" && obj["requestId"]) ||
-      `anon_${order}`;
-    const prev = byMessage.get(id);
+      `anon_${this.#order}`;
+    const prev = this.#byMessage.get(id);
     if (!prev || output >= prev.output) {
-      byMessage.set(id, {
+      this.#byMessage.set(id, {
         input,
         cacheWrite,
         cacheRead,
         output,
-        order: prev ? prev.order : order++,
+        order: prev ? prev.order : this.#order++,
       });
     }
   }
 
-  let lastContextTokens = 0;
-  let lastOrder = -1;
-  let cumulativeInputTokens = 0;
-  let cumulativeCachedTokens = 0;
-  let cumulativeOutputTokens = 0;
+  finish(): TranscriptMetrics {
+    let lastContextTokens = 0;
+    let lastOrder = -1;
+    let cumulativeInputTokens = 0;
+    let cumulativeCachedTokens = 0;
+    let cumulativeOutputTokens = 0;
 
-  for (const entry of byMessage.values()) {
-    cumulativeInputTokens += entry.input + entry.cacheWrite;
-    cumulativeCachedTokens += entry.cacheRead;
-    cumulativeOutputTokens += entry.output;
-    if (entry.order > lastOrder) {
-      lastOrder = entry.order;
-      lastContextTokens = entry.input + entry.cacheWrite + entry.cacheRead;
+    for (const entry of this.#byMessage.values()) {
+      cumulativeInputTokens += entry.input + entry.cacheWrite;
+      cumulativeCachedTokens += entry.cacheRead;
+      cumulativeOutputTokens += entry.output;
+      if (entry.order > lastOrder) {
+        lastOrder = entry.order;
+        lastContextTokens = entry.input + entry.cacheWrite + entry.cacheRead;
+      }
     }
-  }
 
-  return {
-    calls: byMessage.size,
-    lastContextTokens,
-    cumulativeInputTokens,
-    cumulativeCachedTokens,
-    cumulativeOutputTokens,
-  };
+    return {
+      calls: this.#byMessage.size,
+      lastContextTokens,
+      cumulativeInputTokens,
+      cumulativeCachedTokens,
+      cumulativeOutputTokens,
+    };
+  }
 }
 
-export function parseAntigravityTranscript(raw: string): TranscriptMetrics {
-  let calls = 0;
-  let lastContextTokens = 0;
-  let cumulativeInputTokens = 0;
-  let cumulativeCachedTokens = 0;
-  let cumulativeOutputTokens = 0;
+class AntigravityAccumulator {
+  #calls = 0;
+  #lastContextTokens = 0;
+  #cumulativeInputTokens = 0;
+  #cumulativeCachedTokens = 0;
+  #cumulativeOutputTokens = 0;
 
-  for (const line of raw.split("\n")) {
-    if (!line.includes('"PLANNER_RESPONSE"')) continue;
+  pushLine(line: string): void {
+    if (!line.includes('"PLANNER_RESPONSE"')) return;
     let parsed: unknown;
     try {
       parsed = JSON.parse(line);
     } catch {
-      continue;
+      return;
     }
     const obj = asRecord(parsed);
-    if (!obj || obj["type"] !== "PLANNER_RESPONSE") continue;
+    if (!obj || obj["type"] !== "PLANNER_RESPONSE") return;
     const input = num(obj["input_tokens"]);
     const cached = num(obj["cache_read_tokens"]);
     const output = num(obj["output_tokens"]);
-    if (input + cached + output === 0) continue;
+    if (input + cached + output === 0) return;
 
-    calls += 1;
-    lastContextTokens = input + cached;
-    cumulativeInputTokens += input;
-    cumulativeCachedTokens += cached;
-    cumulativeOutputTokens += output;
+    this.#calls += 1;
+    this.#lastContextTokens = input + cached;
+    this.#cumulativeInputTokens += input;
+    this.#cumulativeCachedTokens += cached;
+    this.#cumulativeOutputTokens += output;
   }
 
-  return {
-    calls,
-    lastContextTokens,
-    cumulativeInputTokens,
-    cumulativeCachedTokens,
-    cumulativeOutputTokens,
-  };
+  finish(): TranscriptMetrics {
+    return {
+      calls: this.#calls,
+      lastContextTokens: this.#lastContextTokens,
+      cumulativeInputTokens: this.#cumulativeInputTokens,
+      cumulativeCachedTokens: this.#cumulativeCachedTokens,
+      cumulativeOutputTokens: this.#cumulativeOutputTokens,
+    };
+  }
+}
+
+export function parseClaudeTranscript(raw: string): TranscriptMetrics {
+  const acc = new ClaudeAccumulator();
+  for (const line of raw.split("\n")) {
+    acc.pushLine(line);
+  }
+  return acc.finish();
+}
+
+export function parseAntigravityTranscript(raw: string): TranscriptMetrics {
+  const acc = new AntigravityAccumulator();
+  for (const line of raw.split("\n")) {
+    acc.pushLine(line);
+  }
+  return acc.finish();
+}
+
+async function streamParseFile(provider: string, filePath: string): Promise<TranscriptMetrics> {
+  const acc = provider === "claude" ? new ClaudeAccumulator() : new AntigravityAccumulator();
+  const stream = createReadStream(filePath, { encoding: "utf8" });
+  const rl = createInterface({ input: stream, crlfDelay: Infinity });
+  try {
+    for await (const line of rl) {
+      acc.pushLine(line);
+    }
+  } finally {
+    rl.close();
+    stream.destroy();
+  }
+  return acc.finish();
 }
 
 export class TranscriptProbe {
@@ -154,9 +196,10 @@ export class TranscriptProbe {
     cwd: string,
     sessionId: string | null | undefined,
   ): Promise<TranscriptMetrics | null> {
-    if (!sessionId || !sessionId.trim()) return null;
+    const trimmed = sessionId?.trim();
+    if (!trimmed || !isValidSessionId(trimmed)) return null;
 
-    const candidates = this.#candidatePaths(provider, cwd, sessionId.trim());
+    const candidates = this.#candidatePaths(provider, cwd, trimmed);
     for (const filePath of candidates) {
       const parsed = await this.#readCandidate(provider, filePath);
       if (parsed) return parsed;
@@ -194,18 +237,14 @@ export class TranscriptProbe {
   async #readCandidate(provider: string, filePath: string): Promise<TranscriptMetrics | null> {
     try {
       const info = await stat(filePath);
-      if (!info.isFile() || info.size === 0 || info.size > MAX_READ_BYTES) {
+      if (!info.isFile() || info.size === 0 || info.size > MAX_STREAM_BYTES) {
         return null;
       }
       const cached = this.#cache.get(filePath);
       if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
         return cached.metrics;
       }
-      const raw = await readFile(filePath, "utf8");
-      const metrics =
-        provider === "claude"
-          ? parseClaudeTranscript(raw)
-          : parseAntigravityTranscript(raw);
+      const metrics = await streamParseFile(provider, filePath);
       this.#cache.set(filePath, { mtimeMs: info.mtimeMs, size: info.size, metrics });
       if (this.#cache.size > MAX_CACHE_ENTRIES) {
         const oldest = this.#cache.keys().next().value;

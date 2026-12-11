@@ -34,7 +34,7 @@ export function defaultStatePath(): string {
 
 export class CounterStore {
   #filePath: string;
-  #loaded = false;
+  #loadPromise: Promise<void> | null = null;
   #data: StateFile = { version: 1, agents: {} };
   #writeQueue: Promise<void> = Promise.resolve();
 
@@ -42,19 +42,35 @@ export class CounterStore {
     this.#filePath = filePath;
   }
 
-  async load(): Promise<void> {
-    if (this.#loaded) return;
-    this.#loaded = true;
+  load(): Promise<void> {
+    if (!this.#loadPromise) {
+      this.#loadPromise = this.#readFromDisk();
+    }
+    return this.#loadPromise;
+  }
+
+  async #readFromDisk(): Promise<void> {
     try {
       const raw = await readFile(this.#filePath, "utf8");
       const parsed = stateFileSchema.safeParse(JSON.parse(raw));
       if (parsed.success) {
         this.#data = parsed.data;
+      } else {
+        await this.#backupCorruptFile();
       }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
         console.error("[context-guard] Failed to read state file:", error);
+        await this.#backupCorruptFile();
       }
+    }
+  }
+
+  async #backupCorruptFile(): Promise<void> {
+    try {
+      await rename(this.#filePath, `${this.#filePath}.bak.${Date.now()}`);
+    } catch {
+      // Best-effort backup only.
     }
   }
 

@@ -101,6 +101,7 @@ export class ContextGuardTracker {
   #store: CounterStore;
   #probe: TranscriptProbe;
   #now: () => Date;
+  #agentQueues = new Map<string, Promise<unknown>>();
 
   constructor(
     store: CounterStore = new CounterStore(),
@@ -110,6 +111,20 @@ export class ContextGuardTracker {
     this.#store = store;
     this.#probe = probe;
     this.#now = now;
+  }
+
+  #serialized<T>(agentId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.#agentQueues.get(agentId) ?? Promise.resolve();
+    const next = prev.catch(() => {}).then(fn);
+    this.#agentQueues.set(agentId, next);
+    void next
+      .finally(() => {
+        if (this.#agentQueues.get(agentId) === next) {
+          this.#agentQueues.delete(agentId);
+        }
+      })
+      .catch(() => {});
+    return next;
   }
 
   registerHooks(server: PluginServerContext): () => void {
@@ -154,62 +169,54 @@ export class ContextGuardTracker {
     };
   }
 
-  async recordTurnAfter(paseo: PaseoApi, agentId: string): Promise<void> {
-    const prev: AgentCounter = this.#store.get(agentId) ?? {
-      turns: 0,
-      calls: 0,
-      lastContextTokens: 0,
-      contextMaxTokens: null,
-      cumulativeInputTokens: 0,
-      cumulativeCachedTokens: 0,
-      cumulativeOutputTokens: 0,
-      totalCostUsd: null,
-      updatedAt: this.#now().toISOString(),
-      resetAt: null,
-    };
+  recordTurnAfter(paseo: PaseoApi, agentId: string): Promise<void> {
+    return this.#serialized(agentId, async () => {
+      await this.#store.load();
 
-    let usage = {
-      contextTokens: prev.lastContextTokens,
-      contextMaxTokens: prev.contextMaxTokens,
-      inputTokens: 0,
-      cachedTokens: 0,
-      outputTokens: 0,
-      costUsd: null as number | null,
-    };
-
-    try {
-      const refreshed = await paseo.agents.ref(agentId).refresh();
-      if (refreshed?.agent) {
-        const parsed = readUsageFromAgent(refreshed.agent);
-        usage = {
-          contextTokens: parsed.contextTokens > 0 ? parsed.contextTokens : prev.lastContextTokens,
-          contextMaxTokens: parsed.contextMaxTokens ?? prev.contextMaxTokens,
-          inputTokens: parsed.inputTokens,
-          cachedTokens: parsed.cachedTokens,
-          outputTokens: parsed.outputTokens,
-          costUsd: parsed.costUsd,
-        };
+      let fetched: ReturnType<typeof readUsageFromAgent> | null = null;
+      try {
+        const refreshed = await paseo.agents.ref(agentId).refresh();
+        if (refreshed?.agent) {
+          fetched = readUsageFromAgent(refreshed.agent);
+        }
+      } catch {
+        // Keep incrementing turn counters even if refresh fails.
       }
-    } catch {
-      // Keep incrementing turn counters even if refresh fails.
-    }
 
-    const nextCost =
-      usage.costUsd !== null
-        ? (prev.totalCostUsd ?? 0) + usage.costUsd
-        : prev.totalCostUsd;
+      // Re-read after awaiting refresh so concurrent reset/compact writes are preserved.
+      const prev: AgentCounter = this.#store.get(agentId) ?? {
+        turns: 0,
+        calls: 0,
+        lastContextTokens: 0,
+        contextMaxTokens: null,
+        cumulativeInputTokens: 0,
+        cumulativeCachedTokens: 0,
+        cumulativeOutputTokens: 0,
+        totalCostUsd: null,
+        updatedAt: this.#now().toISOString(),
+        resetAt: null,
+      };
 
-    this.#store.set(agentId, {
-      turns: prev.turns + 1,
-      calls: prev.calls + 1,
-      lastContextTokens: usage.contextTokens,
-      contextMaxTokens: usage.contextMaxTokens,
-      cumulativeInputTokens: prev.cumulativeInputTokens + usage.inputTokens,
-      cumulativeCachedTokens: prev.cumulativeCachedTokens + usage.cachedTokens,
-      cumulativeOutputTokens: prev.cumulativeOutputTokens + usage.outputTokens,
-      totalCostUsd: nextCost,
-      updatedAt: this.#now().toISOString(),
-      resetAt: prev.resetAt,
+      const contextTokens =
+        fetched && fetched.contextTokens > 0 ? fetched.contextTokens : prev.lastContextTokens;
+      const contextMaxTokens = fetched?.contextMaxTokens ?? prev.contextMaxTokens;
+      const nextCost =
+        fetched?.costUsd != null
+          ? (prev.totalCostUsd ?? 0) + fetched.costUsd
+          : prev.totalCostUsd;
+
+      this.#store.set(agentId, {
+        turns: prev.turns + 1,
+        calls: prev.calls + 1,
+        lastContextTokens: contextTokens,
+        contextMaxTokens,
+        cumulativeInputTokens: prev.cumulativeInputTokens + (fetched?.inputTokens ?? 0),
+        cumulativeCachedTokens: prev.cumulativeCachedTokens + (fetched?.cachedTokens ?? 0),
+        cumulativeOutputTokens: prev.cumulativeOutputTokens + (fetched?.outputTokens ?? 0),
+        totalCostUsd: nextCost,
+        updatedAt: this.#now().toISOString(),
+        resetAt: prev.resetAt,
+      });
     });
   }
 
@@ -269,21 +276,27 @@ export class ContextGuardTracker {
       const stored = this.#store.get(agent.id);
       const live = readUsageFromAgent(agent);
 
-      // If the counter wasn't manually reset, augment with local transcript probe so
-      // agents created prior to plugin load still show accurate calls and context.
+      // Honor manual counter resets until a newer turn updates the agent.
+      const recentlyReset =
+        stored?.resetAt != null &&
+        (!agent.updatedAt || stored.resetAt >= agent.updatedAt) &&
+        stored.turns === 0;
+
       const probed =
         stored?.resetAt != null
           ? null
           : await this.#probe.read(agent.provider, agent.cwd, extractSessionId(agent));
 
-      const contextTokens = Math.max(
-        live.contextTokens,
-        stored?.lastContextTokens ?? 0,
-        probed?.lastContextTokens ?? 0,
-      );
+      const contextTokens = recentlyReset
+        ? 0
+        : Math.max(
+            live.contextTokens,
+            stored?.lastContextTokens ?? 0,
+            probed?.lastContextTokens ?? 0,
+          );
       const contextMaxTokens = live.contextMaxTokens ?? stored?.contextMaxTokens ?? null;
       const turns = stored?.turns ?? (probed && probed.calls > 0 ? 1 : 0);
-      const calls = Math.max(stored?.calls ?? 0, probed?.calls ?? 0, turns);
+      const calls = recentlyReset ? 0 : Math.max(stored?.calls ?? 0, probed?.calls ?? 0, turns);
 
       const cumulativeInputTokens = Math.max(
         stored?.cumulativeInputTokens ?? 0,
@@ -399,57 +412,63 @@ export class ContextGuardTracker {
     };
   }
 
-  async compactAgent(
+  compactAgent(
     paseo: PaseoApi,
     agentId: string,
   ): Promise<{ ok: boolean; commandSent: string; message: string }> {
-    await this.#store.load();
-    const ref = paseo.agents.ref(agentId);
-    const refreshed = await ref.refresh();
-    const agent = refreshed?.agent;
-    if (!agent) {
-      throw new Error(`Agent ${agentId} not found.`);
-    }
-    if (agent.status === "running" || agent.status === "initializing") {
+    return this.#serialized(agentId, async () => {
+      await this.#store.load();
+      const ref = paseo.agents.ref(agentId);
+      const refreshed = await ref.refresh();
+      const agent = refreshed?.agent;
+      if (!agent) {
+        throw new Error(`Agent ${agentId} not found.`);
+      }
+      if (agent.status === "running" || agent.status === "initializing") {
+        return {
+          ok: false,
+          commandSent: "",
+          message: "Agent is currently busy; wait until the turn finishes before compacting.",
+        };
+      }
+
+      const command = COMPACT_PROVIDERS.has(agent.provider)
+        ? "/compact"
+        : FALLBACK_HANDOFF_PROMPT;
+      await ref.send(command);
+      this.#store.reset(agentId, this.#now().toISOString());
+
       return {
-        ok: false,
-        commandSent: "",
-        message: "Agent is currently busy; wait until the turn finishes before compacting.",
+        ok: true,
+        commandSent: command,
+        message:
+          command === "/compact"
+            ? "Sent /compact and reset local counters."
+            : "Sent handoff summary prompt and reset local counters.",
       };
-    }
-
-    const command = COMPACT_PROVIDERS.has(agent.provider)
-      ? "/compact"
-      : FALLBACK_HANDOFF_PROMPT;
-    await ref.send(command);
-    this.#store.reset(agentId, this.#now().toISOString());
-
-    return {
-      ok: true,
-      commandSent: command,
-      message:
-        command === "/compact"
-          ? "Sent /compact and reset local counters."
-          : "Sent handoff summary prompt and reset local counters.",
-    };
+    });
   }
 
-  async archiveAgent(
+  archiveAgent(
     paseo: PaseoApi,
     agentId: string,
   ): Promise<{ ok: boolean; archivedAt: string }> {
-    await this.#store.load();
-    const res = await paseo.agents.ref(agentId).archive();
-    this.#store.delete(agentId);
-    return {
-      ok: true,
-      archivedAt: res.archivedAt,
-    };
+    return this.#serialized(agentId, async () => {
+      await this.#store.load();
+      const res = await paseo.agents.ref(agentId).archive();
+      this.#store.delete(agentId);
+      return {
+        ok: true,
+        archivedAt: res.archivedAt,
+      };
+    });
   }
 
-  async resetCounter(agentId: string): Promise<{ ok: boolean }> {
-    await this.#store.load();
-    this.#store.reset(agentId, this.#now().toISOString());
-    return { ok: true };
+  resetCounter(agentId: string): Promise<{ ok: boolean }> {
+    return this.#serialized(agentId, async () => {
+      await this.#store.load();
+      this.#store.reset(agentId, this.#now().toISOString());
+      return { ok: true };
+    });
   }
 }

@@ -4,7 +4,7 @@ Context Guard watches active coding agents across every workspace on a Paseo hos
 
 ## How it works
 
-The plugin listens to Paseo agent lifecycle hooks (`agent.create.after`, `agent.turn.after`, and `agent.archive.after`) and inspects each active agent's reported usage snapshot (`lastUsage`) along with local provider session counters persisted under the daemon's plugin data directory.
+The plugin listens to Paseo agent lifecycle hooks (`agent.create.after`, `agent.turn.after`, and `agent.archive.after`) and combines each active agent's reported Paseo usage (`lastUsage`) with persisted per-agent counters. For sessions that started before Context Guard was installed, it also reads token usage lines from local Claude Code and Antigravity transcript files to backfill call counts and context size.
 
 Each active agent is evaluated against configurable warning and eviction thresholds for both current context tokens and cumulative call count:
 
@@ -28,6 +28,11 @@ Thresholds can be tuned under Settings > Plugins > Context Guard:
 
 Context Guard adds a sidebar item, a full dashboard screen, a Command Center command, workspace row badges, composer pills with an action popover, and a plugin settings screen.
 
-The daemon-side service reads active agent and workspace metadata through the local Paseo SDK and stores lightweight per-agent counters in `~/.paseo/plugin-data/context-guard/state.json`. No transcript contents or usage data leave the local machine.
+The daemon-side service reads:
+
+- Active agent and workspace metadata through the local Paseo SDK.
+- Token usage fields from local Claude Code transcript files under `~/.claude/projects/` (or `$CLAUDE_CONFIG_DIR/projects/`) and Antigravity transcript files under `~/.gemini/antigravity-cli/brain/<session>/.system_generated/logs/transcript.jsonl`.
+
+It writes lightweight per-agent numeric counters under `$PASEO_HOME/plugin-data/context-guard/state.json` (default `~/.paseo/plugin-data/context-guard/state.json`). No transcript text or usage data leaves the local machine.
 
 Compaction sends `/compact` to providers that support it (such as Claude Code and Antigravity) or a brief summary-and-handoff instruction to providers without a built-in compact command. Context counts depend on usage fields reported by each provider and refresh after turns complete.
