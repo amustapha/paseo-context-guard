@@ -183,11 +183,14 @@ function workspaceDisplayName(cwd: string, workspaceTitle: string | null | undef
   return base || cwd;
 }
 
+const AUTO_ACTION_COOLDOWN_MS = 5 * 60 * 1000;
+
 export class ContextGuardTracker {
   #store: CounterStore;
   #probe: TranscriptProbe;
   #now: () => Date;
   #agentQueues = new Map<string, Promise<unknown>>();
+  #lastAutoActionAt = new Map<string, number>();
 
   constructor(
     store: CounterStore = new CounterStore(),
@@ -213,7 +216,10 @@ export class ContextGuardTracker {
     return next;
   }
 
-  registerHooks(server: PluginServerContext): () => void {
+  registerHooks(
+    server: PluginServerContext,
+    getSettings: () => Promise<ContextGuardSettings> = async () => ({ ...DEFAULT_SETTINGS }),
+  ): () => void {
     const cleanups: Array<() => void> = [];
 
     cleanups.push(
@@ -237,9 +243,16 @@ export class ContextGuardTracker {
     );
 
     cleanups.push(
-      server.addHook("agent.turn.after", async ({ agent }, { paseo }) => {
+      server.addHook("agent.turn.after", async ({ agent, outcome }, { paseo }) => {
         await this.#store.load();
-        await this.recordTurnAfter(paseo, agent.id);
+        const latest = await this.recordTurnAfter(paseo, agent.id);
+        if (outcome.kind !== "completed" || !latest) return;
+
+        const settings = await getSettings();
+        if (settings.autoAction === "off") return;
+        if (agent.background && !settings.includeBackgroundAgents) return;
+
+        await this.maybeRunAutoAction(paseo, agent.id, latest, settings);
       }),
     );
 
@@ -247,6 +260,7 @@ export class ContextGuardTracker {
       server.addHook("agent.archive.after", async ({ agent }) => {
         await this.#store.load();
         this.#store.delete(agent.id);
+        this.#lastAutoActionAt.delete(agent.id);
       }),
     );
 
@@ -255,14 +269,56 @@ export class ContextGuardTracker {
     };
   }
 
-  recordTurnAfter(paseo: PaseoApi, agentId: string): Promise<void> {
+  async maybeRunAutoAction(
+    paseo: PaseoApi,
+    agentId: string,
+    counter: AgentCounter,
+    settings: ContextGuardSettings,
+  ): Promise<{ triggered: boolean; action: ContextGuardSettings["autoAction"] }> {
+    if (settings.autoAction === "off") {
+      return { triggered: false, action: "off" };
+    }
+    const { level } = evaluateHealth(counter.lastContextTokens, counter.calls, settings);
+    if (level !== "evict") {
+      return { triggered: false, action: settings.autoAction };
+    }
+
+    const nowMs = this.#now().getTime();
+    const lastMs = this.#lastAutoActionAt.get(agentId) ?? 0;
+    if (nowMs - lastMs < AUTO_ACTION_COOLDOWN_MS) {
+      return { triggered: false, action: settings.autoAction };
+    }
+    this.#lastAutoActionAt.set(agentId, nowMs);
+
+    try {
+      if (settings.autoAction === "compact") {
+        const res = await this.compactAgent(paseo, agentId);
+        console.log(`[context-guard] Auto-compact for ${agentId}: ${res.message}`);
+        return { triggered: res.ok, action: "compact" };
+      }
+      if (settings.autoAction === "handoff_archive") {
+        const res = await this.handoffAndArchiveAgent(paseo, agentId);
+        console.log(
+          `[context-guard] Auto-handoff & archive for ${agentId} -> ${res.newAgentId ?? "none"}: ${res.message}`,
+        );
+        return { triggered: res.ok, action: "handoff_archive" };
+      }
+    } catch (error) {
+      console.error(`[context-guard] Auto-action (${settings.autoAction}) failed for ${agentId}:`, error);
+    }
+    return { triggered: false, action: settings.autoAction };
+  }
+
+  recordTurnAfter(paseo: PaseoApi, agentId: string): Promise<AgentCounter> {
     return this.#serialized(agentId, async () => {
       await this.#store.load();
 
       let fetched: ReturnType<typeof readUsageFromAgent> | null = null;
+      let agentRecord: PaseoAgent | null = null;
       try {
         const refreshed = await paseo.agents.ref(agentId).refresh();
         if (refreshed?.agent) {
+          agentRecord = refreshed.agent;
           fetched = readUsageFromAgent(refreshed.agent);
         }
       } catch {
@@ -283,17 +339,26 @@ export class ContextGuardTracker {
         resetAt: null,
       };
 
-      const contextTokens =
-        fetched && fetched.contextTokens > 0 ? fetched.contextTokens : prev.lastContextTokens;
+      const probed =
+        prev.resetAt != null || !agentRecord
+          ? null
+          : await this.#probe.read(agentRecord.provider, agentRecord.cwd, extractSessionId(agentRecord));
+
+      const contextTokens = Math.max(
+        fetched?.contextTokens ?? 0,
+        probed?.lastContextTokens ?? 0,
+        prev.lastContextTokens,
+      );
       const contextMaxTokens = fetched?.contextMaxTokens ?? prev.contextMaxTokens;
+      const nextCalls = Math.max(prev.calls + 1, probed?.calls ?? 0);
       const nextCost =
         fetched?.costUsd != null
           ? (prev.totalCostUsd ?? 0) + fetched.costUsd
           : prev.totalCostUsd;
 
-      this.#store.set(agentId, {
+      const updated: AgentCounter = {
         turns: prev.turns + 1,
-        calls: prev.calls + 1,
+        calls: nextCalls,
         lastContextTokens: contextTokens,
         contextMaxTokens,
         cumulativeInputTokens: prev.cumulativeInputTokens + (fetched?.inputTokens ?? 0),
@@ -302,7 +367,9 @@ export class ContextGuardTracker {
         totalCostUsd: nextCost,
         updatedAt: this.#now().toISOString(),
         resetAt: prev.resetAt,
-      });
+      };
+      this.#store.set(agentId, updated);
+      return updated;
     });
   }
 
@@ -320,6 +387,7 @@ export class ContextGuardTracker {
       evictCalls: rawSettings?.evictCalls ?? DEFAULT_SETTINGS.evictCalls,
       includeBackgroundAgents:
         rawSettings?.includeBackgroundAgents ?? DEFAULT_SETTINGS.includeBackgroundAgents,
+      autoAction: rawSettings?.autoAction ?? DEFAULT_SETTINGS.autoAction,
     };
 
     const [agentList, workspaceList] = await Promise.all([

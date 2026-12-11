@@ -5,6 +5,7 @@ import {
   SettingsCard,
   SettingsInput,
   SettingsSection,
+  SettingsSelect,
   SettingsSwitch,
   useToast,
 } from "@getpaseo/plugin/client/ui";
@@ -14,6 +15,7 @@ import {
   contextGuardSettings,
   contextGuardSettingsSchema,
   DEFAULT_SETTINGS,
+  type AutoAction,
   type ContextGuardSettings,
 } from "../shared/settings.js";
 
@@ -191,6 +193,28 @@ export function ContextGuardSettingsScreen({ theme, layout }: PluginSurfaceProps
           </Text>
         </Pressable>
       </View>
+
+      <SettingsSection title="Automation on eviction">
+        <SettingsCard>
+          <SettingsSelect<AutoAction>
+            label="Automatic eviction action"
+            hint="Optional action triggered automatically after a turn completes above the eviction threshold (5-minute cooldown per agent)."
+            value={values.autoAction}
+            disabled={!revision || settings.saving}
+            options={[
+              { value: "off", label: "Notify only (manual)" },
+              { value: "compact", label: "Auto-compact (/compact)" },
+              { value: "handoff_archive", label: "Auto-handoff to new agent & archive" },
+            ]}
+            onValueChange={(next) => {
+              if (!revision) return;
+              void settings.save({ ...values, autoAction: next }, revision).then((saved) => {
+                if (saved) toast.show("Automatic eviction action updated.", { variant: "success" });
+              });
+            }}
+          />
+        </SettingsCard>
+      </SettingsSection>
 
       <SettingsSection title="Scope">
         <SettingsCard>

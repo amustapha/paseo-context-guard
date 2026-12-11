@@ -17,7 +17,8 @@ export function ContextGuardWorkspaceBadge({ workspaceId }: PluginWorkspaceRowBa
       : isEvict
         ? "Evict · "
         : "";
-  const label = `${countPrefix}${formatTokens(summary.maxContextTokens)} · ${summary.maxCalls}c`;
+  const callsText = `${summary.maxCalls} ${summary.maxCalls === 1 ? "call" : "calls"}`;
+  const label = `${countPrefix}${formatTokens(summary.maxContextTokens)} · ${callsText}`;
 
   return (
     <WorkspaceRowBadge

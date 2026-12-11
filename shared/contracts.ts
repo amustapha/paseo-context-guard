@@ -1,6 +1,6 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
-import type { ContextGuardSettings } from "./settings.js";
+import { autoActionSchema, type ContextGuardSettings } from "./settings.js";
 
 export const healthLevelSchema = z.enum(["ok", "warn", "evict"]);
 export type HealthLevel = z.infer<typeof healthLevelSchema>;
@@ -60,6 +60,7 @@ export const snapshotOutputSchema = z.object({
     warnCalls: z.number().int(),
     evictCalls: z.number().int(),
     includeBackgroundAgents: z.boolean(),
+    autoAction: autoActionSchema,
   }),
   totals: z.object({
     activeAgents: z.number().int().nonnegative(),

@@ -12,7 +12,6 @@ import { ContextGuardTracker } from "./server/tracker.js";
 export default function contribute(server: PluginServerContext) {
   const settingsHandle = server.registerSettings(contextGuardSettings);
   const tracker = new ContextGuardTracker();
-  const removeHooks = tracker.registerHooks(server);
 
   async function readSettings(): Promise<ContextGuardSettings> {
     try {
@@ -31,6 +30,8 @@ export default function contribute(server: PluginServerContext) {
     }
     return { ...DEFAULT_SETTINGS };
   }
+
+  const removeHooks = tracker.registerHooks(server, readSettings);
 
   server.handle(snapshotRpc, async (input, { paseo }) => {
     const settings = await readSettings();

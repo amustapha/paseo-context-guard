@@ -312,4 +312,62 @@ describe("ContextGuardTracker", () => {
     expect(callOrder).toEqual(["create", "archive"]);
     await store.flush();
   });
+
+  it("triggers auto-action once when over evict threshold and enforces cooldown", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "context-guard-auto-"));
+    tempDirs.push(dir);
+    let nowMs = Date.parse("2026-12-11T12:00:00Z");
+    const store = new CounterStore(join(dir, "state.json"));
+    const tracker = new ContextGuardTracker(store, undefined, () => new Date(nowMs));
+
+    const sendMock = vi.fn().mockResolvedValue(undefined);
+    const paseo = {
+      agents: {
+        ref: vi.fn(() => ({
+          refresh: vi.fn().mockResolvedValue({
+            agent: {
+              id: "ag_auto",
+              provider: "claude",
+              status: "idle",
+              cwd: "/repo/x",
+            },
+          }),
+          send: sendMock,
+        })),
+      },
+    } as unknown as PaseoApi;
+
+    const overLimit = {
+      turns: 10,
+      calls: 70,
+      lastContextTokens: 180_000,
+      contextMaxTokens: 200_000,
+      cumulativeInputTokens: 0,
+      cumulativeCachedTokens: 0,
+      cumulativeOutputTokens: 0,
+      totalCostUsd: null,
+      updatedAt: "2026-12-11T12:00:00Z",
+      resetAt: null,
+    };
+
+    const settings = {
+      warnContextTokens: 120_000,
+      evictContextTokens: 150_000,
+      warnCalls: 40,
+      evictCalls: 60,
+      includeBackgroundAgents: true,
+      autoAction: "compact" as const,
+    };
+
+    const first = await tracker.maybeRunAutoAction(paseo, "ag_auto", overLimit, settings);
+    expect(first.triggered).toBe(true);
+    expect(sendMock).toHaveBeenCalledTimes(1);
+
+    // Immediate second call within 5-minute cooldown must be skipped
+    nowMs += 60_000;
+    const second = await tracker.maybeRunAutoAction(paseo, "ag_auto", overLimit, settings);
+    expect(second.triggered).toBe(false);
+    expect(sendMock).toHaveBeenCalledTimes(1);
+    await store.flush();
+  });
 });

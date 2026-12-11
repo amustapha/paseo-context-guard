@@ -22,6 +22,7 @@ Thresholds can be tuned under Settings > Plugins > Context Guard:
 - Eviction context tokens (default 150,000)
 - Warning call count (default 40)
 - Eviction call count (default 60)
+- Automatic eviction action (Notify only, Auto-compact, or Auto-handoff to new agent & archive; default Notify only)
 - Include background agents (default enabled)
 
 ## Capabilities, data, and limits

@@ -383,7 +383,14 @@ export function ContextGuardDashboardScreen({
     warnCalls: 40,
     evictCalls: 60,
     includeBackgroundAgents: true,
+    autoAction: "off" as const,
   };
+  const autoLabel =
+    settings.autoAction === "compact"
+      ? " · Auto: Compact"
+      : settings.autoAction === "handoff_archive"
+        ? " · Auto: Handoff & archive"
+        : "";
 
   return (
     <ScrollView
@@ -404,7 +411,7 @@ export function ContextGuardDashboardScreen({
           </Text>
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>
             Warn at {formatTokens(settings.warnContextTokens)} / {settings.warnCalls} calls · Evict
-            at {formatTokens(settings.evictContextTokens)} / {settings.evictCalls} calls
+            at {formatTokens(settings.evictContextTokens)} / {settings.evictCalls} calls{autoLabel}
           </Text>
         </View>
 

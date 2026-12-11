@@ -222,9 +222,10 @@ export function ComposerGuardPill({ agentId, openPopover }: PluginComposerPillIt
   }
 
   const isEvict = report.level === "evict";
+  const callsText = `${report.calls} ${report.calls === 1 ? "call" : "calls"}`;
   const label = isEvict
     ? `${formatTokens(report.contextTokens)} · Compact / Handoff`
-    : `${formatTokens(report.contextTokens)} · ${report.calls}c`;
+    : `${formatTokens(report.contextTokens)} · ${callsText}`;
 
   return (
     <ComposerPill
