@@ -18,6 +18,92 @@ const COMPACT_PROVIDERS = new Set(["claude", "antigravity"]);
 const FALLBACK_HANDOFF_PROMPT =
   "Context Guard: summarize our current state, modified files, verified results, and remaining steps in <= 25 concise bullets so we can continue cleanly in a fresh session.";
 
+const MAX_SNIPPET_CHARS = 900;
+const MAX_HANDOFF_BODY_CHARS = 3_600;
+
+function truncateText(text: string, maxChars: number): string {
+  const cleaned = text.trim();
+  if (cleaned.length <= maxChars) return cleaned;
+  return `${cleaned.slice(0, maxChars - 1).trimEnd()}…`;
+}
+
+function extractTimelineText(entries: readonly unknown[]): {
+  firstUser: string | null;
+  recentUsers: string[];
+  recentAssistants: string[];
+} {
+  let firstUser: string | null = null;
+  const recentUsers: string[] = [];
+  const recentAssistants: string[] = [];
+
+  for (const entry of entries) {
+    if (!entry || typeof entry !== "object") continue;
+    const item = (entry as { item?: Record<string, unknown> }).item;
+    if (!item || typeof item !== "object") continue;
+    const type = item["type"];
+    const text = typeof item["text"] === "string" ? item["text"].trim() : "";
+    if (!text) continue;
+    if (type === "user_message") {
+      if (!firstUser) firstUser = truncateText(text, MAX_SNIPPET_CHARS);
+      recentUsers.push(truncateText(text, 500));
+    } else if (type === "assistant_message") {
+      recentAssistants.push(truncateText(text, MAX_SNIPPET_CHARS));
+    }
+  }
+
+  return {
+    firstUser,
+    recentUsers: recentUsers.slice(-2),
+    recentAssistants: recentAssistants.slice(-2),
+  };
+}
+
+export function buildHandoffPrompt(input: {
+  oldAgentId: string;
+  title: string;
+  cwd: string;
+  firstUser: string | null;
+  recentUsers: string[];
+  recentAssistants: string[];
+}): string {
+  const sections: string[] = [
+    `Fresh session handoff from archived agent \`${input.oldAgentId.slice(0, 8)}\` (${input.title}) to keep context lean.`,
+    `Working directory: \`${input.cwd}\``,
+  ];
+
+  if (input.firstUser) {
+    sections.push(`## Original Goal\n${input.firstUser}`);
+  }
+  if (input.recentUsers.length > 0) {
+    const distinctRecent = input.recentUsers.filter((u) => u !== input.firstUser);
+    if (distinctRecent.length > 0) {
+      sections.push(`## Latest User Instructions\n${distinctRecent.join("\n\n")}`);
+    }
+  }
+  if (input.recentAssistants.length > 0) {
+    sections.push(`## Latest Progress & State\n${input.recentAssistants.join("\n\n---\n\n")}`);
+  }
+
+  sections.push(
+    "## Next Step\nContinue from this clean handoff state. Inspect only the specific files or git status needed to verify current state, then proceed with any remaining work (or wait for the next instruction if the prior task was already complete).",
+  );
+
+  return truncateText(sections.join("\n\n"), MAX_HANDOFF_BODY_CHARS);
+}
+
+function buildProviderModelSpec(provider: string, model: string | null | undefined): string {
+  const trimmedModel = model?.trim();
+  if (!trimmedModel) return provider;
+  if (trimmedModel.startsWith(`${provider}/`)) return trimmedModel;
+  return `${provider}/${trimmedModel}`;
+}
+
+function continuationTitle(rawTitle: string | null | undefined): string {
+  const base = rawTitle?.trim() || "Continued session";
+  if (/\(continued\)$/i.test(base)) return base;
+  return `${base.slice(0, 80)} (continued)`;
+}
+
 function safeInt(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) && value > 0
     ? Math.floor(value)
@@ -460,6 +546,83 @@ export class ContextGuardTracker {
       return {
         ok: true,
         archivedAt: res.archivedAt,
+      };
+    });
+  }
+
+  handoffAndArchiveAgent(
+    paseo: PaseoApi,
+    agentId: string,
+  ): Promise<{
+    ok: boolean;
+    newAgentId: string | null;
+    archivedAt: string | null;
+    message: string;
+  }> {
+    return this.#serialized(agentId, async () => {
+      await this.#store.load();
+      const ref = paseo.agents.ref(agentId);
+      const refreshed = await ref.refresh();
+      const agent = refreshed?.agent;
+      if (!agent) {
+        throw new Error(`Agent ${agentId} not found.`);
+      }
+      if (agent.status === "running" || agent.status === "initializing") {
+        return {
+          ok: false,
+          newAgentId: null,
+          archivedAt: null,
+          message: "Agent is currently busy; wait until the turn finishes before handing off.",
+        };
+      }
+
+      const [headPage, tailPage] = await Promise.all([
+        ref.timeline.refetch({ direction: "head", limit: 6 }).catch(() => ({ entries: [] })),
+        ref.timeline.refetch({ direction: "tail", limit: 24 }).catch(() => ({ entries: [] })),
+      ]);
+
+      const headInfo = extractTimelineText(headPage.entries ?? []);
+      const tailInfo = extractTimelineText(tailPage.entries ?? []);
+      const title = agent.title?.trim() || `${agent.provider} (${agent.id.slice(0, 7)})`;
+      const prompt = buildHandoffPrompt({
+        oldAgentId: agent.id,
+        title,
+        cwd: agent.cwd,
+        firstUser: headInfo.firstUser ?? tailInfo.firstUser,
+        recentUsers: tailInfo.recentUsers,
+        recentAssistants: tailInfo.recentAssistants,
+      });
+
+      const config = {
+        provider: buildProviderModelSpec(agent.provider, agent.model),
+        ...(agent.currentModeId ? { modeId: agent.currentModeId } : {}),
+        ...(agent.thinkingOptionId ? { thinkingOptionId: agent.thinkingOptionId } : {}),
+      };
+
+      const nextTitle = continuationTitle(agent.title);
+      const created = agent.workspaceId
+        ? await paseo.workspaces.ref(agent.workspaceId).agents.create({
+            config,
+            title: nextTitle,
+            prompt,
+            background: Boolean(agent.background),
+          })
+        : await paseo.agents.create({
+            config,
+            cwd: agent.cwd,
+            title: nextTitle,
+            prompt,
+            background: Boolean(agent.background),
+          });
+
+      const archived = await ref.archive();
+      this.#store.delete(agentId);
+
+      return {
+        ok: true,
+        newAgentId: created.id,
+        archivedAt: archived.archivedAt,
+        message: "Created fresh replacement agent with handoff summary and archived old agent.",
       };
     });
   }

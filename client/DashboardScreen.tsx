@@ -103,6 +103,7 @@ function AgentRow({
   compact,
   onOpen,
   onCompact,
+  onHandoffAndArchive,
   onArchive,
   busyAction,
 }: {
@@ -113,6 +114,7 @@ function AgentRow({
   compact: boolean;
   onOpen?: () => void;
   onCompact: () => void;
+  onHandoffAndArchive: () => void;
   onArchive: () => void;
   busyAction: boolean;
 }) {
@@ -194,29 +196,6 @@ function AgentRow({
 
           <Pressable
             accessibilityRole="button"
-            disabled={agentBusy || busyAction}
-            onPress={onCompact}
-            style={{
-              backgroundColor: agentBusy ? theme.colors.surface2 : theme.colors.accent,
-              paddingHorizontal: 10,
-              paddingVertical: 6,
-              borderRadius: 6,
-              opacity: agentBusy || busyAction ? 0.55 : 1,
-            }}
-          >
-            <Text
-              style={{
-                color: agentBusy ? theme.colors.foregroundMuted : theme.colors.accentForeground,
-                fontSize: 12,
-                fontWeight: "600",
-              }}
-            >
-              Compact
-            </Text>
-          </Pressable>
-
-          <Pressable
-            accessibilityRole="button"
             disabled={busyAction}
             onPress={onArchive}
             style={{
@@ -228,7 +207,7 @@ function AgentRow({
             }}
           >
             <Text style={{ color: theme.colors.statusDanger, fontSize: 12, fontWeight: "600" }}>
-              Archive
+              Archive only
             </Text>
           </Pressable>
         </View>
@@ -306,6 +285,66 @@ function AgentRow({
           ))}
         </View>
       ) : null}
+
+      <View style={{ flexDirection: compact ? "column" : "row", gap: 8, paddingTop: 2 }}>
+        <Pressable
+          accessibilityRole="button"
+          disabled={agentBusy || busyAction}
+          onPress={onCompact}
+          style={{
+            flex: 1,
+            flexDirection: "row",
+            justifyContent: "center",
+            alignItems: "center",
+            gap: 6,
+            backgroundColor: agentBusy ? theme.colors.surface2 : theme.colors.accent,
+            paddingHorizontal: 12,
+            paddingVertical: 9,
+            borderRadius: 8,
+            opacity: agentBusy || busyAction ? 0.55 : 1,
+          }}
+        >
+          <Icon
+            name="Minimize2"
+            size={14}
+            color={agentBusy ? theme.colors.foregroundMuted : theme.colors.accentForeground}
+          />
+          <Text
+            style={{
+              color: agentBusy ? theme.colors.foregroundMuted : theme.colors.accentForeground,
+              fontSize: 13,
+              fontWeight: "600",
+            }}
+          >
+            {agentBusy ? "Busy — wait to compact" : "Compact (/compact)"}
+          </Text>
+        </Pressable>
+
+        <Pressable
+          accessibilityRole="button"
+          disabled={agentBusy || busyAction}
+          onPress={onHandoffAndArchive}
+          style={{
+            flex: 1,
+            flexDirection: "row",
+            justifyContent: "center",
+            alignItems: "center",
+            gap: 6,
+            backgroundColor: theme.colors.surface0,
+            borderColor: report.level === "ok" ? theme.colors.border : toneColor,
+            borderWidth: 1,
+            paddingHorizontal: 12,
+            paddingVertical: 9,
+            borderRadius: 8,
+            opacity: agentBusy || busyAction ? 0.55 : 1,
+          }}
+        >
+          <Icon name="ArrowRightLeft" size={14} color={toneColor} />
+          <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>
+            Handoff to new agent & archive
+          </Text>
+        </Pressable>
+      </View>
     </View>
   );
 }
@@ -317,7 +356,7 @@ export function ContextGuardDashboardScreen({
   navigation,
 }: PluginScreenProps) {
   const { data, isLoading, isFetching, refetch, error } = useContextGuardSnapshot();
-  const { compact, archive } = useContextGuardActions();
+  const { compact, handoffAndArchive, archive } = useContextGuardActions();
   const [filter, setFilter] = useState<FilterMode>("attention");
 
   const filteredAgents = useMemo(() => {
@@ -521,8 +560,20 @@ export function ContextGuardDashboardScreen({
                   : undefined
               }
               onCompact={() => compact.mutate(report.agentId)}
+              onHandoffAndArchive={() =>
+                handoffAndArchive.mutate(report.agentId, {
+                  onSuccess: (res) => {
+                    if (res.ok && res.newAgentId && navigation?.openAgent) {
+                      navigation.openAgent({
+                        agentId: res.newAgentId,
+                        serverId: host.id,
+                      });
+                    }
+                  },
+                })
+              }
               onArchive={() => archive.mutate(report.agentId)}
-              busyAction={compact.isPending || archive.isPending}
+              busyAction={compact.isPending || handoffAndArchive.isPending || archive.isPending}
             />
           ))}
         </View>

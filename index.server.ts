@@ -2,6 +2,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   archiveAgentRpc,
   compactAgentRpc,
+  handoffAndArchiveRpc,
   resetCounterRpc,
   snapshotRpc,
 } from "./shared/contracts.js";
@@ -42,6 +43,10 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(archiveAgentRpc, async ({ agentId }, { paseo }) => {
     return tracker.archiveAgent(paseo, agentId);
+  });
+
+  server.handle(handoffAndArchiveRpc, async ({ agentId }, { paseo }) => {
+    return tracker.handoffAndArchiveAgent(paseo, agentId);
   });
 
   server.handle(resetCounterRpc, async ({ agentId }) => {

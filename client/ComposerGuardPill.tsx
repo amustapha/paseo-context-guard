@@ -16,7 +16,7 @@ function GuardPillPopover({
   openScreen,
 }: PluginComposerPillPopoverProps) {
   const { data } = useContextGuardSnapshot();
-  const { compact, archive, reset } = useContextGuardActions();
+  const { compact, handoffAndArchive, archive, reset } = useContextGuardActions();
   const report = data?.agents.find((a) => a.agentId === agentId);
 
   if (!report) {
@@ -32,6 +32,7 @@ function GuardPillPopover({
   const isEvict = report.level === "evict";
   const toneColor = isEvict ? theme.colors.statusDanger : theme.colors.statusWarning;
   const isBusy = report.status === "running" || report.status === "initializing";
+  const mutating = compact.isPending || handoffAndArchive.isPending || archive.isPending;
 
   return (
     <View style={{ flex: 1, minHeight: 0, backgroundColor: theme.colors.surface0 }}>
@@ -39,7 +40,7 @@ function GuardPillPopover({
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
           <Icon name={isEvict ? "Flame" : "AlertTriangle"} size={16} color={toneColor} />
           <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "600", flex: 1 }}>
-            {isEvict ? "Session needs compaction or eviction" : "Context approaching threshold"}
+            {isEvict ? "Session needs compaction or handoff" : "Context approaching threshold"}
           </Text>
         </View>
 
@@ -77,19 +78,31 @@ function GuardPillPopover({
         <View style={{ gap: 8 }}>
           <Pressable
             accessibilityRole="button"
-            disabled={isBusy || compact.isPending}
+            disabled={isBusy || mutating}
             onPress={() => {
-              compact.mutate(agentId, { onSuccess: () => close() });
+              compact.mutate(agentId, {
+                onSuccess: (res) => {
+                  if (res.ok) close();
+                },
+              });
             }}
             style={{
+              flexDirection: "row",
+              justifyContent: "center",
+              alignItems: "center",
+              gap: 6,
               backgroundColor: isBusy ? theme.colors.surface2 : theme.colors.accent,
-              paddingVertical: 9,
+              paddingVertical: 10,
               paddingHorizontal: 12,
               borderRadius: 8,
-              alignItems: "center",
-              opacity: isBusy || compact.isPending ? 0.6 : 1,
+              opacity: isBusy || mutating ? 0.6 : 1,
             }}
           >
+            <Icon
+              name="Minimize2"
+              size={14}
+              color={isBusy ? theme.colors.foregroundMuted : theme.colors.accentForeground}
+            />
             <Text
               style={{
                 color: isBusy ? theme.colors.foregroundMuted : theme.colors.accentForeground,
@@ -97,14 +110,50 @@ function GuardPillPopover({
                 fontWeight: "600",
               }}
             >
-              {isBusy ? "Wait for current turn to finish" : "Compact session (/compact)"}
+              {compact.isPending
+                ? "Compacting..."
+                : isBusy
+                  ? "Wait for turn to finish"
+                  : "Compact (/compact)"}
+            </Text>
+          </Pressable>
+
+          <Pressable
+            accessibilityRole="button"
+            disabled={isBusy || mutating}
+            onPress={() => {
+              handoffAndArchive.mutate(agentId, {
+                onSuccess: (res) => {
+                  if (res.ok) close();
+                },
+              });
+            }}
+            style={{
+              flexDirection: "row",
+              justifyContent: "center",
+              alignItems: "center",
+              gap: 6,
+              backgroundColor: theme.colors.surface1,
+              borderWidth: 1,
+              borderColor: toneColor,
+              paddingVertical: 10,
+              paddingHorizontal: 12,
+              borderRadius: 8,
+              opacity: isBusy || mutating ? 0.6 : 1,
+            }}
+          >
+            <Icon name="ArrowRightLeft" size={14} color={toneColor} />
+            <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>
+              {handoffAndArchive.isPending
+                ? "Handing off & archiving..."
+                : "Handoff to new agent & archive"}
             </Text>
           </Pressable>
 
           <View style={{ flexDirection: "row", gap: 8 }}>
             <Pressable
               accessibilityRole="button"
-              disabled={archive.isPending}
+              disabled={mutating}
               onPress={() => {
                 archive.mutate(agentId, { onSuccess: () => close() });
               }}
@@ -120,7 +169,7 @@ function GuardPillPopover({
               }}
             >
               <Text style={{ color: theme.colors.statusDanger, fontSize: 12, fontWeight: "600" }}>
-                Archive agent
+                Archive only
               </Text>
             </Pressable>
 
@@ -174,7 +223,7 @@ export function ComposerGuardPill({ agentId, openPopover }: PluginComposerPillIt
 
   const isEvict = report.level === "evict";
   const label = isEvict
-    ? `Evict · ${formatTokens(report.contextTokens)} (${report.calls}c)`
+    ? `${formatTokens(report.contextTokens)} · Compact / Handoff`
     : `${formatTokens(report.contextTokens)} · ${report.calls}c`;
 
   return (

@@ -10,7 +10,7 @@ Each active agent is evaluated against configurable warning and eviction thresho
 
 - Healthy agents stay quiet with no visual clutter.
 - Warning agents show an amber workspace row badge and a composer pill above the prompt box.
-- Eviction-ready agents show a red workspace row badge, a composer pill with one-click compaction or archiving, and bubble to the top of the Context Guard screen.
+- Eviction-ready agents show a red workspace row badge, a composer pill with one-click **Compact** or **Handoff to new agent & archive** actions, and bubble to the top of the Context Guard screen.
 
 ## Setup
 

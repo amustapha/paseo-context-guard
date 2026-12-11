@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   archiveAgentRpc,
   compactAgentRpc,
+  handoffAndArchiveRpc,
   resetCounterRpc,
   snapshotRpc,
   type ContextGuardSnapshot,
@@ -27,6 +28,7 @@ export function useContextGuardActions() {
   const toast = useToast();
   const runCompact = useRpc(compactAgentRpc);
   const runArchive = useRpc(archiveAgentRpc);
+  const runHandoff = useRpc(handoffAndArchiveRpc);
   const runReset = useRpc(resetCounterRpc);
 
   const invalidate = () => {
@@ -36,15 +38,22 @@ export function useContextGuardActions() {
   const compact = useMutation({
     mutationFn: (agentId: string) => runCompact({ agentId }),
     onSuccess: (res) => {
-      if (res.ok) {
-        toast.show(res.message, { variant: "success" });
-      } else {
-        toast.show(res.message, { variant: "warning" });
-      }
+      toast.show(res.message, { variant: res.ok ? "success" : "warning" });
       invalidate();
     },
     onError: (err) => {
       toast.error(err instanceof Error ? err.message : "Failed to compact agent.");
+    },
+  });
+
+  const handoffAndArchive = useMutation({
+    mutationFn: (agentId: string) => runHandoff({ agentId }),
+    onSuccess: (res) => {
+      toast.show(res.message, { variant: res.ok ? "success" : "warning" });
+      invalidate();
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : "Failed to hand off and archive agent.");
     },
   });
 
@@ -70,5 +79,5 @@ export function useContextGuardActions() {
     },
   });
 
-  return { compact, archive, reset };
+  return { compact, handoffAndArchive, archive, reset };
 }

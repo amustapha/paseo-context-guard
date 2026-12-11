@@ -104,6 +104,19 @@ export const archiveAgentRpc = defineRpc({
   }),
 });
 
+export const handoffAndArchiveRpc = defineRpc({
+  name: "guard.handoff_and_archive",
+  input: z.object({
+    agentId: z.string().min(1),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    newAgentId: z.string().nullable(),
+    archivedAt: z.string().nullable(),
+    message: z.string(),
+  }),
+});
+
 export const resetCounterRpc = defineRpc({
   name: "guard.reset_counter",
   input: z.object({

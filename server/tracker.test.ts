@@ -248,4 +248,68 @@ describe("ContextGuardTracker", () => {
     expect(afterReset.agents[0]?.contextTokens).toBe(0);
     await store.flush();
   });
+
+  it("creates a fresh replacement agent with handoff summary before archiving the old agent", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "context-guard-handoff-"));
+    tempDirs.push(dir);
+    const store = new CounterStore(join(dir, "state.json"));
+    const tracker = new ContextGuardTracker(store);
+
+    const callOrder: string[] = [];
+    const createAgentMock = vi.fn().mockImplementation(async (opts: { prompt?: string; title?: string }) => {
+      callOrder.push("create");
+      expect(opts.title).toContain("(continued)");
+      expect(opts.prompt).toContain("Implement billing webhook");
+      expect(opts.prompt).toContain("Added signature validation");
+      return { id: "ag_fresh_123" };
+    });
+    const archiveMock = vi.fn().mockImplementation(async () => {
+      callOrder.push("archive");
+      return { archivedAt: "2026-12-11T12:15:00Z" };
+    });
+
+    const oldAgent = {
+      id: "ag_bloated",
+      workspaceId: "wks_billing",
+      provider: "claude",
+      model: "claude-sonnet-5-5",
+      currentModeId: "bypassPermissions",
+      thinkingOptionId: "medium",
+      status: "idle",
+      cwd: "/repo/billing",
+      title: "Billing webhook",
+      background: false,
+      archivedAt: null,
+      updatedAt: "2026-12-11T12:10:00Z",
+      lastUsage: { contextWindowUsedTokens: 210_000 },
+    };
+
+    const paseo = {
+      agents: {
+        ref: vi.fn(() => ({
+          refresh: vi.fn().mockResolvedValue({ agent: oldAgent }),
+          archive: archiveMock,
+          timeline: {
+            refetch: vi.fn().mockResolvedValue({
+              entries: [
+                { item: { type: "user_message", text: "Implement billing webhook with HMAC verification." } },
+                { item: { type: "assistant_message", text: "Added signature validation and unit tests; remaining step is retry handling." } },
+              ],
+            }),
+          },
+        })),
+      },
+      workspaces: {
+        ref: vi.fn(() => ({
+          agents: { create: createAgentMock },
+        })),
+      },
+    } as unknown as PaseoApi;
+
+    const res = await tracker.handoffAndArchiveAgent(paseo, "ag_bloated");
+    expect(res.ok).toBe(true);
+    expect(res.newAgentId).toBe("ag_fresh_123");
+    expect(callOrder).toEqual(["create", "archive"]);
+    await store.flush();
+  });
 });

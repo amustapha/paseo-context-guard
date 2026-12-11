@@ -11,8 +11,8 @@ Context Guard makes bloated sessions visible in real time and gives you one-clic
 ## Features
 
 - **Workspace Row Badges** — Shows an amber (`warn`) or red (`evict`) badge directly under any workspace with a bloated agent; stays hidden when healthy.
-- **Agent Composer Pill + Action Popover** — Appears above an agent's composer once it crosses your warning or eviction threshold, showing live context tokens, call count, estimated replay multiplier, and one-click **Compact** (`/compact`) or **Archive** buttons.
-- **Context Guard Dashboard Screen** — Ranked list of active agents across all workspaces with summary counters, progress bars against thresholds, **Action Needed / All Active** filters, and one-click **Open**, **Compact**, and **Archive** actions.
+- **Agent Composer Pill + Action Popover** — Appears above an agent's composer once it crosses your warning or eviction threshold, showing live context tokens, call count, estimated replay multiplier, and one-click **Compact** (`/compact`), **Handoff to new agent & archive**, or **Archive only** buttons.
+- **Context Guard Dashboard Screen** — Ranked list of active agents across all workspaces with summary counters, progress bars against thresholds, **Action Needed / All Active** filters, and prominent **Compact** and **Handoff to new agent & archive** CTAs on every agent card.
 - **Configurable Thresholds** — Tune warning/eviction token counts, call-count limits, and background-agent tracking under **Settings → Plugins → Context Guard**.
 - **Command Center Integration** — Press `Cmd+K` / `Ctrl+K` and run **Open Context Guard**.
 - **100% Local** — Reads Paseo daemon agent state and local transcripts only; nothing leaves your machine.
