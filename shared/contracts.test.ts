@@ -14,17 +14,17 @@ describe("context-guard shared helpers", () => {
       reasons: [],
     });
 
-    expect(evaluateHealth(125_000, 15, DEFAULT_SETTINGS)).toEqual({
+    expect(evaluateHealth(160_000, 15, DEFAULT_SETTINGS)).toEqual({
       level: "warn",
       reasons: ["context_warn"],
     });
 
-    expect(evaluateHealth(60_000, 42, DEFAULT_SETTINGS)).toEqual({
+    expect(evaluateHealth(60_000, 85, DEFAULT_SETTINGS)).toEqual({
       level: "warn",
       reasons: ["calls_warn"],
     });
 
-    expect(evaluateHealth(160_000, 75, DEFAULT_SETTINGS)).toEqual({
+    expect(evaluateHealth(260_000, 130, DEFAULT_SETTINGS)).toEqual({
       level: "evict",
       reasons: ["context_evict", "calls_evict"],
     });

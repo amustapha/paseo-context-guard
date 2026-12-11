@@ -25,6 +25,7 @@ export const agentContextReportSchema = z.object({
   model: z.string().nullable(),
   status: z.string(),
   cwd: z.string(),
+  cwdMissing: z.boolean().default(false),
   background: z.boolean(),
   contextTokens: z.number().int().nonnegative(),
   contextMaxTokens: z.number().int().nonnegative().nullable(),

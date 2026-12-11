@@ -5,10 +5,10 @@ export const autoActionSchema = z.enum(["off", "compact", "handoff_archive"]);
 export type AutoAction = z.infer<typeof autoActionSchema>;
 
 export const DEFAULT_SETTINGS = {
-  warnContextTokens: 120_000,
-  evictContextTokens: 150_000,
-  warnCalls: 40,
-  evictCalls: 60,
+  warnContextTokens: 150_000,
+  evictContextTokens: 250_000,
+  warnCalls: 80,
+  evictCalls: 120,
   includeBackgroundAgents: true,
   autoAction: "off" as AutoAction,
 } as const;

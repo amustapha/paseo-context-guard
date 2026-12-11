@@ -197,6 +197,26 @@ function AgentRow({
                 {report.level.toUpperCase()}
               </Text>
             </View>
+            {report.cwdMissing ? (
+              <View
+                style={{
+                  paddingHorizontal: 7,
+                  paddingVertical: 2,
+                  borderRadius: 999,
+                  backgroundColor: theme.colors.surface2,
+                }}
+              >
+                <Text
+                  style={{
+                    color: theme.colors.statusDanger,
+                    fontSize: 11,
+                    fontWeight: "700",
+                  }}
+                >
+                  MISSING CWD
+                </Text>
+              </View>
+            ) : null}
             {report.queuedAction ? (
               <View
                 style={{
@@ -339,7 +359,7 @@ function AgentRow({
       <View style={{ flexDirection: compact ? "column" : "row", gap: 8, paddingTop: 2 }}>
         <Pressable
           accessibilityRole="button"
-          disabled={busyAction || report.queuedAction === "compact"}
+          disabled={busyAction || report.cwdMissing || report.queuedAction === "compact"}
           onPress={onCompact}
           style={{
             flex: 1,
@@ -351,7 +371,8 @@ function AgentRow({
             paddingHorizontal: 12,
             paddingVertical: 9,
             borderRadius: 8,
-            opacity: busyAction || report.queuedAction === "compact" ? 0.55 : 1,
+            opacity:
+              busyAction || report.cwdMissing || report.queuedAction === "compact" ? 0.55 : 1,
           }}
         >
           <Icon name="Minimize2" size={14} color={theme.colors.accentForeground} />
@@ -362,17 +383,19 @@ function AgentRow({
               fontWeight: "600",
             }}
           >
-            {report.queuedAction === "compact"
-              ? "Queued: compact after turn"
-              : agentBusy
-                ? "Queue compact (after turn)"
-                : "Compact (/compact)"}
+            {report.cwdMissing
+              ? "Directory missing — archive only"
+              : report.queuedAction === "compact"
+                ? "Queued: compact after turn"
+                : agentBusy
+                  ? "Queue compact (after turn)"
+                  : "Compact (/compact)"}
           </Text>
         </Pressable>
 
         <Pressable
           accessibilityRole="button"
-          disabled={busyAction || report.queuedAction === "handoff_archive"}
+          disabled={busyAction || report.cwdMissing || report.queuedAction === "handoff_archive"}
           onPress={onHandoffAndArchive}
           style={{
             flex: 1,
@@ -386,16 +409,21 @@ function AgentRow({
             paddingHorizontal: 12,
             paddingVertical: 9,
             borderRadius: 8,
-            opacity: busyAction || report.queuedAction === "handoff_archive" ? 0.55 : 1,
+            opacity:
+              busyAction || report.cwdMissing || report.queuedAction === "handoff_archive"
+                ? 0.55
+                : 1,
           }}
         >
           <Icon name="ArrowRightLeft" size={14} color={toneColor} />
           <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>
-            {report.queuedAction === "handoff_archive"
-              ? "Queued: handoff after turn"
-              : agentBusy
-                ? "Queue handoff & archive (after turn)"
-                : "Handoff to new agent & archive"}
+            {report.cwdMissing
+              ? "Handoff unavailable (missing cwd)"
+              : report.queuedAction === "handoff_archive"
+                ? "Queued: handoff after turn"
+                : agentBusy
+                  ? "Queue handoff & archive (after turn)"
+                  : "Handoff to new agent & archive"}
           </Text>
         </Pressable>
 

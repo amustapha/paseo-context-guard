@@ -1,3 +1,4 @@
+import { stat } from "node:fs/promises";
 import { basename } from "node:path";
 import type { PaseoAgent, PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
@@ -205,6 +206,16 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+async function defaultDirExists(dirPath: string): Promise<boolean> {
+  if (!dirPath) return true;
+  try {
+    const info = await stat(dirPath);
+    return info.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 export interface BulkActionResult {
   ok: boolean;
   executedCount: number;
@@ -218,17 +229,21 @@ export class ContextGuardTracker {
   #store: CounterStore;
   #probe: TranscriptProbe;
   #now: () => Date;
+  #dirExists: (dirPath: string) => Promise<boolean>;
   #agentQueues = new Map<string, Promise<unknown>>();
   #lastAutoActionAt = new Map<string, number>();
+  #pendingCompactTurns = new Set<string>();
 
   constructor(
     store: CounterStore = new CounterStore(),
     probe: TranscriptProbe = new TranscriptProbe(),
     now: () => Date = () => new Date(),
+    dirExists: (dirPath: string) => Promise<boolean> = defaultDirExists,
   ) {
     this.#store = store;
     this.#probe = probe;
     this.#now = now;
+    this.#dirExists = dirExists;
   }
 
   #serialized<T>(agentId: string, fn: () => Promise<T>): Promise<T> {
@@ -277,6 +292,25 @@ export class ContextGuardTracker {
     cleanups.push(
       server.addHook("agent.turn.after", async ({ agent, outcome }, { paseo }) => {
         await this.#store.load();
+
+        if ((agent as { archivedAt?: string | null }).archivedAt) {
+          this.#store.delete(agent.id);
+          this.#lastAutoActionAt.delete(agent.id);
+          this.#pendingCompactTurns.delete(agent.id);
+          return;
+        }
+
+        // Ignore /compact's own turn completion so pre-compaction usage does not
+        // repopulate lastContextTokens or immediately re-trigger auto-compact.
+        if (this.#pendingCompactTurns.delete(agent.id)) {
+          await this.#serialized(agent.id, async () => {
+            await this.#store.load();
+            this.#store.reset(agent.id, this.#now().toISOString());
+          });
+          await this.drainQueuedAction(paseo, agent.id);
+          return;
+        }
+
         const latest = await this.recordTurnAfter(paseo, agent.id);
         if (!latest) return;
 
@@ -300,6 +334,7 @@ export class ContextGuardTracker {
           await this.#store.load();
           this.#store.delete(agent.id);
           this.#lastAutoActionAt.delete(agent.id);
+          this.#pendingCompactTurns.delete(agent.id);
         });
       }),
     );
@@ -349,7 +384,7 @@ export class ContextGuardTracker {
     return { triggered: false, action: settings.autoAction };
   }
 
-  recordTurnAfter(paseo: PaseoApi, agentId: string): Promise<AgentCounter> {
+  recordTurnAfter(paseo: PaseoApi, agentId: string): Promise<AgentCounter | null> {
     return this.#serialized(agentId, async () => {
       await this.#store.load();
 
@@ -359,6 +394,12 @@ export class ContextGuardTracker {
         const refreshed = await paseo.agents.ref(agentId).refresh();
         if (refreshed?.agent) {
           agentRecord = refreshed.agent;
+          if (agentRecord.archivedAt) {
+            this.#store.delete(agentId);
+            this.#lastAutoActionAt.delete(agentId);
+            this.#pendingCompactTurns.delete(agentId);
+            return null;
+          }
           fetched = readUsageFromAgent(refreshed.agent);
         }
       } catch {
@@ -385,11 +426,13 @@ export class ContextGuardTracker {
           ? null
           : await this.#probe.read(agentRecord.provider, agentRecord.cwd, extractSessionId(agentRecord));
 
-      const contextTokens = Math.max(
-        fetched?.contextTokens ?? 0,
-        probed?.lastContextTokens ?? 0,
-        prev.lastContextTokens,
-      );
+      // Prefer live usage (so context drops after compaction instead of ratcheting upward).
+      const contextTokens =
+        fetched && fetched.contextTokens > 0
+          ? fetched.contextTokens
+          : probed && probed.lastContextTokens > 0
+            ? probed.lastContextTokens
+            : prev.lastContextTokens;
       const contextMaxTokens = fetched?.contextMaxTokens ?? prev.contextMaxTokens;
       const nextCalls = Math.max(prev.calls + 1, probed?.calls ?? 0);
       const nextCost =
@@ -462,6 +505,15 @@ export class ContextGuardTracker {
     }
 
     const reports: AgentContextReport[] = [];
+    const dirCheckCache = new Map<string, boolean>();
+    const checkDir = async (dirPath: string): Promise<boolean> => {
+      if (!dirPath) return true;
+      const cached = dirCheckCache.get(dirPath);
+      if (cached !== undefined) return cached;
+      const exists = await this.#dirExists(dirPath);
+      dirCheckCache.set(dirPath, exists);
+      return exists;
+    };
 
     for (const entry of agentList.entries) {
       const agent = entry.agent;
@@ -485,11 +537,12 @@ export class ContextGuardTracker {
 
       const contextTokens = recentlyReset
         ? 0
-        : Math.max(
-            live.contextTokens,
-            stored?.lastContextTokens ?? 0,
-            probed?.lastContextTokens ?? 0,
-          );
+        : live.contextTokens > 0
+          ? live.contextTokens
+          : probed && probed.lastContextTokens > 0
+            ? probed.lastContextTokens
+            : (stored?.lastContextTokens ?? 0);
+      const cwdMissing = agent.cwd ? !(await checkDir(agent.cwd)) : false;
       const contextMaxTokens = live.contextMaxTokens ?? stored?.contextMaxTokens ?? null;
       const turns = stored?.turns ?? (probed && probed.calls > 0 ? 1 : 0);
       const calls = recentlyReset ? 0 : Math.max(stored?.calls ?? 0, probed?.calls ?? 0, turns);
@@ -532,6 +585,7 @@ export class ContextGuardTracker {
         model: agent.model ?? null,
         status: agent.status,
         cwd: agent.cwd,
+        cwdMissing,
         background: Boolean(agent.background),
         contextTokens,
         contextMaxTokens,
@@ -625,7 +679,13 @@ export class ContextGuardTracker {
   ): Promise<{ ok: boolean; queued: boolean; commandSent: string; message: string }> {
     const ref = paseo.agents.ref(agentId);
     const command = COMPACT_PROVIDERS.has(agent.provider) ? "/compact" : FALLBACK_HANDOFF_PROMPT;
-    await ref.send(command);
+    this.#pendingCompactTurns.add(agentId);
+    try {
+      await ref.send(command);
+    } catch (error) {
+      this.#pendingCompactTurns.delete(agentId);
+      throw error;
+    }
     this.#store.reset(agentId, this.#now().toISOString());
 
     return {
@@ -728,6 +788,14 @@ export class ContextGuardTracker {
         return { ran: false, action };
       }
 
+      if (agent.cwd && !(await this.#dirExists(agent.cwd))) {
+        this.#store.setQueuedAction(agentId, null, this.#now().toISOString());
+        console.warn(
+          `[context-guard] Dropped queued ${action} for ${agentId}: working directory no longer exists (${agent.cwd})`,
+        );
+        return { ran: false, action };
+      }
+
       // If another turn genuinely started, keep the action queued for when it finishes.
       if (isAgentBusyStatus(agent.status)) {
         return { ran: false, action };
@@ -765,6 +833,25 @@ export class ContextGuardTracker {
       const agent = refreshed?.agent;
       if (!agent) {
         throw new Error(`Agent ${agentId} not found.`);
+      }
+      if (agent.archivedAt) {
+        this.#store.delete(agentId);
+        this.#lastAutoActionAt.delete(agentId);
+        this.#pendingCompactTurns.delete(agentId);
+        return {
+          ok: false,
+          queued: false,
+          commandSent: "",
+          message: "Agent is already archived.",
+        };
+      }
+      if (agent.cwd && !(await this.#dirExists(agent.cwd))) {
+        return {
+          ok: false,
+          queued: false,
+          commandSent: "",
+          message: `Working directory no longer exists (${agent.cwd}) — archive this agent instead.`,
+        };
       }
       if (isAgentBusyStatus(agent.status)) {
         this.#store.setQueuedAction(agentId, "compact", this.#now().toISOString());
@@ -813,6 +900,27 @@ export class ContextGuardTracker {
       const agent = refreshed?.agent;
       if (!agent) {
         throw new Error(`Agent ${agentId} not found.`);
+      }
+      if (agent.archivedAt) {
+        this.#store.delete(agentId);
+        this.#lastAutoActionAt.delete(agentId);
+        this.#pendingCompactTurns.delete(agentId);
+        return {
+          ok: false,
+          queued: false,
+          newAgentId: null,
+          archivedAt: agent.archivedAt,
+          message: "Agent is already archived.",
+        };
+      }
+      if (agent.cwd && !(await this.#dirExists(agent.cwd))) {
+        return {
+          ok: false,
+          queued: false,
+          newAgentId: null,
+          archivedAt: null,
+          message: `Working directory no longer exists (${agent.cwd}) — archive this agent instead.`,
+        };
       }
       if (isAgentBusyStatus(agent.status)) {
         this.#store.setQueuedAction(agentId, "handoff_archive", this.#now().toISOString());
@@ -890,9 +998,16 @@ export class ContextGuardTracker {
     let executedCount = 0;
     let queuedCount = 0;
     let skippedCount = 0;
+    let missingDirCount = 0;
     let failedCount = 0;
+    let firstFailureReason: string | null = null;
 
     for (const target of targets) {
+      if (target.cwdMissing) {
+        skippedCount += 1;
+        missingDirCount += 1;
+        continue;
+      }
       try {
         const res =
           action === "compact"
@@ -907,6 +1022,9 @@ export class ContextGuardTracker {
         }
       } catch (error) {
         failedCount += 1;
+        if (!firstFailureReason) {
+          firstFailureReason = error instanceof Error ? error.message : String(error);
+        }
         console.error(
           `[context-guard] Bulk ${action} failed for ${target.agentId}:`,
           error,
@@ -922,8 +1040,21 @@ export class ContextGuardTracker {
     if (queuedCount > 0) {
       parts.push(`queued ${queuedCount} running ${queuedCount === 1 ? "agent" : "agents"}`);
     }
+    if (missingDirCount > 0) {
+      parts.push(
+        `skipped ${missingDirCount} with missing directory (archive to clean up)`,
+      );
+    }
+    const otherSkipped = skippedCount - missingDirCount;
+    if (otherSkipped > 0) {
+      parts.push(`skipped ${otherSkipped}`);
+    }
     if (failedCount > 0) {
-      parts.push(`${failedCount} failed`);
+      parts.push(
+        firstFailureReason
+          ? `${failedCount} failed (${firstFailureReason})`
+          : `${failedCount} failed`,
+      );
     }
 
     return {

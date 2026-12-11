@@ -96,7 +96,7 @@ describe("ContextGuardTracker", () => {
     tempDirs.push(dir);
 
     const store = new CounterStore(join(dir, "state.json"));
-    const tracker = new ContextGuardTracker(store);
+    const tracker = new ContextGuardTracker(store, undefined, undefined, async () => true);
 
     const sendMock = vi.fn().mockResolvedValue(undefined);
     const archiveMock = vi.fn().mockResolvedValue({ archivedAt: "2026-12-11T12:00:00Z" });
@@ -125,7 +125,7 @@ describe("ContextGuardTracker", () => {
         background: false,
         archivedAt: null,
         updatedAt: "2026-12-11T11:05:00Z",
-        lastUsage: { contextWindowUsedTokens: 240_000, contextWindowMaxTokens: 1_000_000 },
+        lastUsage: { contextWindowUsedTokens: 280_000, contextWindowMaxTokens: 1_000_000 },
       },
     ];
 
@@ -216,6 +216,7 @@ describe("ContextGuardTracker", () => {
       store,
       undefined,
       () => new Date("2026-12-11T12:00:00Z"),
+      async () => true,
     );
 
     const fakeAgent = {
@@ -229,7 +230,7 @@ describe("ContextGuardTracker", () => {
       background: false,
       archivedAt: null,
       updatedAt: "2026-12-11T11:55:00Z",
-      lastUsage: { contextWindowUsedTokens: 180_000, contextWindowMaxTokens: 200_000 },
+      lastUsage: { contextWindowUsedTokens: 280_000, contextWindowMaxTokens: 1_000_000 },
     };
 
     const paseo = {
@@ -253,7 +254,7 @@ describe("ContextGuardTracker", () => {
     const dir = await mkdtemp(join(tmpdir(), "context-guard-handoff-"));
     tempDirs.push(dir);
     const store = new CounterStore(join(dir, "state.json"));
-    const tracker = new ContextGuardTracker(store);
+    const tracker = new ContextGuardTracker(store, undefined, undefined, async () => true);
 
     const callOrder: string[] = [];
     const createAgentMock = vi.fn().mockImplementation(async (opts: { prompt?: string; title?: string }) => {
@@ -318,7 +319,7 @@ describe("ContextGuardTracker", () => {
     tempDirs.push(dir);
     let nowMs = Date.parse("2026-12-11T12:00:00Z");
     const store = new CounterStore(join(dir, "state.json"));
-    const tracker = new ContextGuardTracker(store, undefined, () => new Date(nowMs));
+    const tracker = new ContextGuardTracker(store, undefined, () => new Date(nowMs), async () => true);
 
     const sendMock = vi.fn().mockResolvedValue(undefined);
     const paseo = {
@@ -376,7 +377,7 @@ describe("ContextGuardTracker", () => {
     const dir = await mkdtemp(join(tmpdir(), "context-guard-queue-"));
     tempDirs.push(dir);
     const store = new CounterStore(join(dir, "state.json"));
-    const tracker = new ContextGuardTracker(store);
+    const tracker = new ContextGuardTracker(store, undefined, undefined, async () => true);
 
     let agentStatus: "running" | "idle" = "running";
     const createAgentMock = vi.fn().mockResolvedValue({ id: "ag_replacement" });
@@ -441,7 +442,7 @@ describe("ContextGuardTracker", () => {
     const dir = await mkdtemp(join(tmpdir(), "context-guard-bulk-"));
     tempDirs.push(dir);
     const store = new CounterStore(join(dir, "state.json"));
-    const tracker = new ContextGuardTracker(store);
+    const tracker = new ContextGuardTracker(store, undefined, undefined, async () => true);
 
     const sendMock = vi.fn().mockResolvedValue(undefined);
     const agents = [
@@ -518,6 +519,189 @@ describe("ContextGuardTracker", () => {
     const canceled = await tracker.cancelQueuedAction("ag_running_warn");
     expect(canceled.ok).toBe(true);
     expect(store.get("ag_running_warn")?.queuedAction).toBeNull();
+    await store.flush();
+  });
+
+  it("drops contextTokens after compaction instead of ratcheting upward and skips /compact's own turn", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "context-guard-drop-"));
+    tempDirs.push(dir);
+    let nowMs = Date.parse("2026-12-11T12:00:00Z");
+    const store = new CounterStore(join(dir, "state.json"));
+    const tracker = new ContextGuardTracker(store, undefined, () => new Date(nowMs), async () => true);
+
+    let liveTokens = 260_000;
+    const sendMock = vi.fn().mockResolvedValue(undefined);
+    const makeAgent = () => ({
+      id: "ag_compact_loop",
+      workspaceId: "wks_1",
+      provider: "claude",
+      model: "claude-sonnet-5-5",
+      status: "idle",
+      cwd: "/repo/a",
+      title: "Compactable agent",
+      background: false,
+      archivedAt: null,
+      updatedAt: new Date(nowMs).toISOString(),
+      lastUsage: { contextWindowUsedTokens: liveTokens, contextWindowMaxTokens: 1_000_000 },
+    });
+
+    const paseo = {
+      agents: {
+        list: vi.fn().mockImplementation(async () => ({ entries: [{ agent: makeAgent() }] })),
+        ref: vi.fn(() => ({
+          refresh: vi.fn().mockImplementation(async () => ({ agent: makeAgent() })),
+          send: sendMock,
+        })),
+      },
+      workspaces: { list: vi.fn().mockResolvedValue({ entries: [] }) },
+    } as unknown as PaseoApi;
+
+    type TurnAfterFn = (
+      event: { agent: ReturnType<typeof makeAgent>; outcome: { kind: string } },
+      ctx: { paseo: PaseoApi },
+    ) => Promise<void>;
+    const hooks = new Map<string, TurnAfterFn>();
+    const fakeServer = {
+      addHook: vi.fn((event: string, handler: TurnAfterFn) => {
+        hooks.set(event, handler);
+        return () => {};
+      }),
+    };
+
+    const settings = {
+      warnContextTokens: 150_000,
+      evictContextTokens: 250_000,
+      warnCalls: 80,
+      evictCalls: 120,
+      includeBackgroundAgents: true,
+      autoAction: "compact" as const,
+    };
+
+    tracker.registerHooks(fakeServer as never, async () => settings);
+    const turnAfterHandler = hooks.get("agent.turn.after");
+    expect(turnAfterHandler).toBeDefined();
+
+    // Turn 1 hits 260k -> triggers auto-compact once.
+    await turnAfterHandler!({ agent: makeAgent(), outcome: { kind: "completed" } }, { paseo });
+    expect(sendMock).toHaveBeenCalledTimes(1);
+
+    // /compact's own turn finishes while provider still reports 260k -> must NOT re-populate or re-compact.
+    nowMs += 10 * 60_000; // even past cooldown
+    await turnAfterHandler!({ agent: makeAgent(), outcome: { kind: "completed" } }, { paseo });
+    expect(sendMock).toHaveBeenCalledTimes(1);
+    expect(store.get("ag_compact_loop")?.lastContextTokens).toBe(0);
+
+    // Next real turn reports compacted 48k -> must record 48k (not ratcheted 260k) and stay healthy.
+    nowMs += 60_000;
+    liveTokens = 48_000;
+    await turnAfterHandler!({ agent: makeAgent(), outcome: { kind: "completed" } }, { paseo });
+    expect(sendMock).toHaveBeenCalledTimes(1);
+    expect(store.get("ag_compact_loop")?.lastContextTokens).toBe(48_000);
+    const snap = await tracker.getSnapshot(paseo, settings);
+    expect(snap.agents[0]?.contextTokens).toBe(48_000);
+    expect(snap.agents[0]?.level).toBe("ok");
+    await store.flush();
+  });
+
+  it("refuses compact/handoff on archived agents and skips missing-cwd agents in bulk handoffAll", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "context-guard-orphan-"));
+    tempDirs.push(dir);
+    const store = new CounterStore(join(dir, "state.json"));
+    const tracker = new ContextGuardTracker(
+      store,
+      undefined,
+      undefined,
+      async (p) => p === "/repo/exists",
+    );
+
+    const createMock = vi.fn().mockResolvedValue({ id: "ag_new" });
+    const archiveMock = vi.fn().mockResolvedValue({ archivedAt: "2026-12-11T13:00:00Z" });
+    const sendMock = vi.fn().mockResolvedValue(undefined);
+
+    const agents = [
+      {
+        id: "ag_missing_cwd",
+        workspaceId: "wks_1",
+        provider: "claude",
+        model: "claude-sonnet-5-5",
+        status: "closed",
+        cwd: "/repo/deleted-worktree",
+        title: "Orphaned ticksim",
+        background: false,
+        archivedAt: null,
+        updatedAt: "2026-12-11T12:00:00Z",
+        lastUsage: { contextWindowUsedTokens: 300_000 },
+      },
+      {
+        id: "ag_valid_cwd",
+        workspaceId: "wks_1",
+        provider: "claude",
+        model: "claude-sonnet-5-5",
+        status: "idle",
+        cwd: "/repo/exists",
+        title: "Valid agent",
+        background: false,
+        archivedAt: null,
+        updatedAt: "2026-12-11T12:01:00Z",
+        lastUsage: { contextWindowUsedTokens: 280_000 },
+      },
+      {
+        id: "ag_already_archived",
+        workspaceId: "wks_1",
+        provider: "claude",
+        model: "claude-sonnet-5-5",
+        status: "idle",
+        cwd: "/repo/exists",
+        title: "Archived agent",
+        background: false,
+        archivedAt: "2026-12-11T11:50:00Z",
+        updatedAt: "2026-12-11T11:50:00Z",
+        lastUsage: { contextWindowUsedTokens: 280_000 },
+      },
+    ];
+
+    const paseo = {
+      agents: {
+        list: vi.fn().mockResolvedValue({ entries: agents.map((agent) => ({ agent })) }),
+        ref: vi.fn((id: string) => ({
+          refresh: vi.fn().mockResolvedValue({ agent: agents.find((a) => a.id === id) }),
+          send: sendMock,
+          archive: archiveMock,
+          timeline: { refetch: vi.fn().mockResolvedValue({ entries: [] }) },
+        })),
+      },
+      workspaces: {
+        list: vi.fn().mockResolvedValue({ entries: [] }),
+        ref: vi.fn(() => ({ agents: { create: createMock } })),
+      },
+    } as unknown as PaseoApi;
+
+    // Archived agent must not be compacted
+    const archivedCompact = await tracker.compactAgent(paseo, "ag_already_archived");
+    expect(archivedCompact.ok).toBe(false);
+    expect(sendMock).not.toHaveBeenCalled();
+
+    // Snapshot marks missing cwd cleanly
+    const snap = await tracker.getSnapshot(paseo);
+    const orphanReport = snap.agents.find((a) => a.agentId === "ag_missing_cwd");
+    expect(orphanReport?.cwdMissing).toBe(true);
+
+    // Bulk handoffAll skips missing cwd with clear message and succeeds on valid agent
+    const bulk = await tracker.handoffAll(paseo, {
+      warnContextTokens: 150_000,
+      evictContextTokens: 250_000,
+      warnCalls: 80,
+      evictCalls: 120,
+      includeBackgroundAgents: true,
+      autoAction: "off",
+    });
+    expect(bulk.ok).toBe(true);
+    expect(bulk.executedCount).toBe(1);
+    expect(bulk.skippedCount).toBe(1);
+    expect(bulk.failedCount).toBe(0);
+    expect(bulk.message).toContain("missing directory");
+    expect(createMock).toHaveBeenCalledTimes(1);
+    expect(archiveMock).toHaveBeenCalledTimes(1);
     await store.flush();
   });
 });
