@@ -577,7 +577,7 @@ export class ContextGuardTracker {
       }
 
       const [headPage, tailPage] = await Promise.all([
-        ref.timeline.refetch({ direction: "head", limit: 6 }).catch(() => ({ entries: [] })),
+        ref.timeline.refetch({ direction: "after", limit: 6 }).catch(() => ({ entries: [] })),
         ref.timeline.refetch({ direction: "tail", limit: 24 }).catch(() => ({ entries: [] })),
       ]);
 
