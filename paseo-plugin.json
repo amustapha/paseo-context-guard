@@ -1,0 +1,9 @@
+{
+  "id": "context-guard",
+  "name": "Context Guard",
+  "description": "Monitors active agent context windows and call counts across workspaces, surfacing sessions that need compaction or eviction before quadratic token replay burns quota.",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.20.2"
+  }
+}

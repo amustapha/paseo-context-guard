@@ -1,0 +1,33 @@
+# Context Guard
+
+Context Guard watches active coding agents across every workspace on a Paseo host, tracks each agent's live context window size and cumulative call count, and highlights sessions that should be compacted or archived before long-history replay drives up token consumption.
+
+## How it works
+
+The plugin listens to Paseo agent lifecycle hooks (`agent.create.after`, `agent.turn.after`, and `agent.archive.after`) and inspects each active agent's reported usage snapshot (`lastUsage`) along with local provider session counters persisted under the daemon's plugin data directory.
+
+Each active agent is evaluated against configurable warning and eviction thresholds for both current context tokens and cumulative call count:
+
+- Healthy agents stay quiet with no visual clutter.
+- Warning agents show an amber workspace row badge and a composer pill above the prompt box.
+- Eviction-ready agents show a red workspace row badge, a composer pill with one-click compaction or archiving, and bubble to the top of the Context Guard screen.
+
+## Setup
+
+No external accounts, API keys, or third-party services are required. Context Guard works with any coding agent provider supported by Paseo on macOS, Linux, and Windows on Paseo 0.20.2 or later.
+
+Thresholds can be tuned under Settings > Plugins > Context Guard:
+
+- Warning context tokens (default 120,000)
+- Eviction context tokens (default 150,000)
+- Warning call count (default 40)
+- Eviction call count (default 60)
+- Include background agents (default enabled)
+
+## Capabilities, data, and limits
+
+Context Guard adds a sidebar item, a full dashboard screen, a Command Center command, workspace row badges, composer pills with an action popover, and a plugin settings screen.
+
+The daemon-side service reads active agent and workspace metadata through the local Paseo SDK and stores lightweight per-agent counters in `~/.paseo/plugin-data/context-guard/state.json`. No transcript contents or usage data leave the local machine.
+
+Compaction sends `/compact` to providers that support it (such as Claude Code and Antigravity) or a brief summary-and-handoff instruction to providers without a built-in compact command. Context counts depend on usage fields reported by each provider and refresh after turns complete.
