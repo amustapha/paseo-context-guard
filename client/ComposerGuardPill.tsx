@@ -1,0 +1,188 @@
+import type {
+  PluginComposerPillItemProps,
+  PluginComposerPillPopoverProps,
+} from "@getpaseo/plugin/client";
+import { ComposerPill, Icon, ScrollView } from "@getpaseo/plugin/client/ui";
+import { Pressable, Text, View } from "react-native";
+import { formatTokens } from "../shared/contracts.js";
+import { useContextGuardActions, useContextGuardSnapshot } from "./hooks.js";
+
+export const DASHBOARD_SCREEN_ID = "context-guard-dashboard";
+
+function GuardPillPopover({
+  theme,
+  agentId,
+  close,
+  openScreen,
+}: PluginComposerPillPopoverProps) {
+  const { data } = useContextGuardSnapshot();
+  const { compact, archive, reset } = useContextGuardActions();
+  const report = data?.agents.find((a) => a.agentId === agentId);
+
+  if (!report) {
+    return (
+      <View style={{ padding: 14, backgroundColor: theme.colors.surface0 }}>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>
+          No active context metrics for this agent yet.
+        </Text>
+      </View>
+    );
+  }
+
+  const isEvict = report.level === "evict";
+  const toneColor = isEvict ? theme.colors.statusDanger : theme.colors.statusWarning;
+  const isBusy = report.status === "running" || report.status === "initializing";
+
+  return (
+    <View style={{ flex: 1, minHeight: 0, backgroundColor: theme.colors.surface0 }}>
+      <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 14, gap: 12 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          <Icon name={isEvict ? "Flame" : "AlertTriangle"} size={16} color={toneColor} />
+          <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "600", flex: 1 }}>
+            {isEvict ? "Session needs compaction or eviction" : "Context approaching threshold"}
+          </Text>
+        </View>
+
+        <View
+          style={{
+            backgroundColor: theme.colors.surface1,
+            borderRadius: 8,
+            borderWidth: 1,
+            borderColor: theme.colors.border,
+            padding: 10,
+            gap: 6,
+          }}
+        >
+          <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>Context window</Text>
+            <Text style={{ color: toneColor, fontSize: 12, fontWeight: "600" }}>
+              {formatTokens(report.contextTokens)}
+              {report.contextMaxTokens ? ` / ${formatTokens(report.contextMaxTokens)}` : ""}
+            </Text>
+          </View>
+          <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>Calls / turns</Text>
+            <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
+              {report.calls} calls · {report.turns} turns
+            </Text>
+          </View>
+          <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>Est. replay cost</Text>
+            <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
+              {report.replayMultiplier.toFixed(1)}x vs 50k session
+            </Text>
+          </View>
+        </View>
+
+        <View style={{ gap: 8 }}>
+          <Pressable
+            accessibilityRole="button"
+            disabled={isBusy || compact.isPending}
+            onPress={() => {
+              compact.mutate(agentId, { onSuccess: () => close() });
+            }}
+            style={{
+              backgroundColor: isBusy ? theme.colors.surface2 : theme.colors.accent,
+              paddingVertical: 9,
+              paddingHorizontal: 12,
+              borderRadius: 8,
+              alignItems: "center",
+              opacity: isBusy || compact.isPending ? 0.6 : 1,
+            }}
+          >
+            <Text
+              style={{
+                color: isBusy ? theme.colors.foregroundMuted : theme.colors.accentForeground,
+                fontSize: 13,
+                fontWeight: "600",
+              }}
+            >
+              {isBusy ? "Wait for current turn to finish" : "Compact session (/compact)"}
+            </Text>
+          </Pressable>
+
+          <View style={{ flexDirection: "row", gap: 8 }}>
+            <Pressable
+              accessibilityRole="button"
+              disabled={archive.isPending}
+              onPress={() => {
+                archive.mutate(agentId, { onSuccess: () => close() });
+              }}
+              style={{
+                flex: 1,
+                backgroundColor: theme.colors.surface1,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+                paddingVertical: 8,
+                paddingHorizontal: 10,
+                borderRadius: 8,
+                alignItems: "center",
+              }}
+            >
+              <Text style={{ color: theme.colors.statusDanger, fontSize: 12, fontWeight: "600" }}>
+                Archive agent
+              </Text>
+            </Pressable>
+
+            <Pressable
+              accessibilityRole="button"
+              disabled={reset.isPending}
+              onPress={() => {
+                reset.mutate(agentId, { onSuccess: () => close() });
+              }}
+              style={{
+                flex: 1,
+                backgroundColor: theme.colors.surface1,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+                paddingVertical: 8,
+                paddingHorizontal: 10,
+                borderRadius: 8,
+                alignItems: "center",
+              }}
+            >
+              <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "500" }}>
+                Reset counter
+              </Text>
+            </Pressable>
+          </View>
+
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => {
+              close();
+              openScreen({ screenId: DASHBOARD_SCREEN_ID });
+            }}
+            style={{ paddingVertical: 6, alignItems: "center" }}
+          >
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+              Open Context Guard dashboard
+            </Text>
+          </Pressable>
+        </View>
+      </ScrollView>
+    </View>
+  );
+}
+
+export function ComposerGuardPill({ agentId, openPopover }: PluginComposerPillItemProps) {
+  const { data } = useContextGuardSnapshot();
+  const report = data?.agents.find((a) => a.agentId === agentId);
+  if (!report || report.level === "ok") {
+    return null;
+  }
+
+  const isEvict = report.level === "evict";
+  const label = isEvict
+    ? `Evict · ${formatTokens(report.contextTokens)} (${report.calls}c)`
+    : `${formatTokens(report.contextTokens)} · ${report.calls}c`;
+
+  return (
+    <ComposerPill
+      icon={isEvict ? "Flame" : "AlertTriangle"}
+      label={label}
+      title={`Context Guard: ${label}`}
+      onPress={() => openPopover(GuardPillPopover)}
+    />
+  );
+}
